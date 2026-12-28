@@ -62,6 +62,15 @@ describe('chunkWholeFile', () => {
     expect(content.slice(fm.row.offsets[0], fm.row.offsets[1])).toBe('body');
   });
 
+  it.each([
+    ['LF', '---\n---\nfirst part\n\n---\nsecond part', 'first part\n\n---\nsecond part'],
+    ['CRLF', '---\r\n---\r\nfirst part\r\n\r\n---\r\nsecond part', 'first part\r\n\r\n---\r\nsecond part'],
+  ])('keeps the text between empty frontmatter and a later horizontal rule (%s)', (_eol, content, body) => {
+    const [c] = chunkWholeFile('n.md', content);
+    expect(c.embeddedText).toBe(`n\n\n${body}`);
+    expect(content.slice(c.row.offsets[0], c.row.offsets[1])).toBe(body);
+  });
+
   it('treats empty frontmatter with no body as an empty note', () => {
     const [c] = chunkWholeFile('Ideas.md', '---\n---');
     expect(c.embeddedText).toBe('Ideas');

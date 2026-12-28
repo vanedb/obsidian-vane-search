@@ -37,6 +37,11 @@ describe('extractPreview', () => {
     expect(extractPreview('---\r\n---\r\nbody')).toBe('body');
   });
 
+  it('keeps the text between empty frontmatter and a later horizontal rule', () => {
+    expect(extractPreview('---\n---\nfirst part\n\n---\nsecond part')).toBe('first part --- second part');
+    expect(extractPreview('---\r\n---\r\nfirst part\r\n\r\n---\r\nsecond part')).toBe('first part --- second part');
+  });
+
   it('strips empty frontmatter with no body', () => {
     expect(extractPreview('---\n---')).toBe('');
   });
