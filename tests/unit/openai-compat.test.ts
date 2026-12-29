@@ -111,6 +111,19 @@ describe('OpenAICompatProvider', () => {
     await expect(new OpenAICompatProvider(cfg, post).embed(['a'], 'doc')).rejects.toThrow(/dimension/i);
   });
 
+  it('probeDimension reports the real length when the configured dimension is wrong', async () => {
+    const post = okPost(); // returns 3 components
+    await expect(new OpenAICompatProvider({ ...cfg, dimension: 512 }, post).probeDimension()).resolves.toBe(3);
+    expect(JSON.parse((post as any).mock.calls[0][1].body).input).toEqual(['search_query: vane search connection test']);
+  });
+
+  it('probeDimension still rejects an empty vector and a failed request', async () => {
+    const empty: HttpPost = async () => ({ status: 200, headers: {}, json: { data: [{ index: 0, embedding: [] }] } });
+    await expect(new OpenAICompatProvider(cfg, empty).probeDimension()).rejects.toMatchObject({ failure: { kind: 'bad-response' } });
+    const denied: HttpPost = async () => ({ status: 401, headers: {}, json: {} });
+    await expect(new OpenAICompatProvider(cfg, denied).probeDimension()).rejects.toMatchObject({ failure: { kind: 'auth' } });
+  });
+
   it('throws on count mismatch and on non-finite values', async () => {
     const short: HttpPost = async () => ({ status: 200, headers: {}, json: { data: [] } });
     await expect(new OpenAICompatProvider(cfg, short).embed(['a'], 'doc')).rejects.toThrow(/count|length/i);

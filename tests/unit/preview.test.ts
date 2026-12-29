@@ -46,7 +46,20 @@ describe('extractPreview', () => {
     expect(extractPreview('---\n---')).toBe('');
   });
 
-  it('truncates to 140 characters', () => {
-    expect(extractPreview('x'.repeat(300))).toHaveLength(140);
+  it('cuts at a word boundary and marks the cut', () => {
+    const preview = extractPreview('container '.repeat(40));
+    expect(preview).toBe(`${'container '.repeat(14).trim()}…`);
+    expect(extractPreview(`${'x'.repeat(139)} next`)).toBe(`${'x'.repeat(139)}…`);
+    expect(extractPreview(`${'x'.repeat(140)} next`)).toBe(`${'x'.repeat(140)}…`);
+  });
+
+  it('shows text that fits without an ellipsis', () => {
+    expect(extractPreview('x'.repeat(140))).toBe('x'.repeat(140));
+  });
+
+  it('cuts text without spaces at 140 characters and keeps emoji whole', () => {
+    expect(extractPreview('x'.repeat(300))).toBe(`${'x'.repeat(140)}…`);
+    expect(extractPreview('会'.repeat(300))).toBe(`${'会'.repeat(140)}…`);
+    expect(extractPreview(`x${'😀'.repeat(200)}`)).toBe(`x${'😀'.repeat(69)}…`);
   });
 });

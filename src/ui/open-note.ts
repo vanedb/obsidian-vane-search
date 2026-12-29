@@ -1,4 +1,5 @@
 import { App, Notice, TFile } from 'obsidian';
+import { REBUILD_COMMAND } from '../command-names';
 
 /**
  * True iff `path` still resolves to a file in the vault. Deleted-file reconciliation is deferred
@@ -12,7 +13,7 @@ export function existsAsFile(app: App, path: string): boolean {
 /** Opens `path` (in a new leaf iff `newLeaf`), or shows a Notice and does nothing if it's gone. */
 export function openNoteOrNotice(app: App, path: string, newLeaf: boolean): void {
   if (!existsAsFile(app, path)) {
-    new Notice('Vane Search: that note no longer exists — run "Rebuild index from scratch"');
+    new Notice(`Vane Search: that note no longer exists — run "${REBUILD_COMMAND}"`);
     return;
   }
   void app.workspace.openLinkText(path, '', newLeaf);

@@ -14,9 +14,9 @@ export interface OpenAICompatConfig {
   maxBatch?: number;
   /**
    * Cumulative-character budget per request (across all inputs in the batch),
-   * in addition to the count-based `maxBatch`. Each embedded input is now
-   * bounded (see MAX_EMBED_CHARS in the chunker, ~12000 chars), so a default
-   * of 96000 keeps ~8 inputs/request well under OpenAI's ~300k-token/request
+   * in addition to the count-based `maxBatch`. Each embedded input is
+   * bounded (see MAX_EMBED_TOKENS in the chunker), so a default of 96000
+   * keeps a request well under OpenAI's ~300k-token/request
    * cap even for dense (CJK/Cyrillic) text.
    */
   maxBatchChars?: number;
@@ -73,6 +73,12 @@ export class OpenAICompatProvider implements EmbeddingProvider {
     return out;
   }
 
+  /** Length of the vectors the endpoint really returns, whatever dimension is configured. */
+  async probeDimension(): Promise<number> {
+    const [v] = await this.embedBatch([`${this.cfg.queryPrefix ?? ''}vane search connection test`], null);
+    return v.length;
+  }
+
   /** Splits inputs into request-sized batches, bounded by count (maxBatch) AND
    * cumulative characters (maxBatchChars). A single input larger than the char
    * budget still gets its own request rather than being dropped or merged. */
@@ -97,7 +103,8 @@ export class OpenAICompatProvider implements EmbeddingProvider {
     return batches;
   }
 
-  private async embedBatch(input: string[]): Promise<Float32Array[]> {
+  /** `dimension` null accepts any non-empty vector (see probeDimension). */
+  private async embedBatch(input: string[], dimension: number | null = this.cfg.dimension): Promise<Float32Array[]> {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (this.cfg.apiKey) headers.Authorization = `Bearer ${this.cfg.apiKey}`;
     const url = `${this.cfg.baseUrl.replace(/\/$/, '')}/embeddings`;
@@ -119,10 +126,10 @@ export class OpenAICompatProvider implements EmbeddingProvider {
     const ordered = data.slice().sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
     return ordered.map((row, i) => {
       const emb = row.embedding;
-      if (!Array.isArray(emb) || emb.length !== this.cfg.dimension) {
-        throw new EmbeddingError({ kind: 'bad-response', message: `row ${i}: expected dimension ${this.cfg.dimension}, got ${Array.isArray(emb) ? emb.length : 'none'}` });
+      if (!Array.isArray(emb) || emb.length === 0 || (dimension !== null && emb.length !== dimension)) {
+        throw new EmbeddingError({ kind: 'bad-response', message: `row ${i}: expected ${dimension === null ? 'an embedding' : `dimension ${dimension}`}, got ${Array.isArray(emb) ? emb.length : 'none'}` });
       }
-      const v = new Float32Array(this.cfg.dimension);
+      const v = new Float32Array(emb.length);
       for (let j = 0; j < emb.length; j++) {
         if (!Number.isFinite(emb[j])) throw new EmbeddingError({ kind: 'bad-response', message: `row ${i}: non-finite value` });
         v[j] = emb[j];
