@@ -7,15 +7,19 @@ import { createIndexHost } from '../../src/index/index-host';
 import { MemoryVaneIndex } from '../../src/index/memory-vane-index';
 import { FakeEmbeddingProvider } from '../../src/providers/fake';
 import { DEFAULT_SETTINGS } from '../../src/settings/settings';
+import { INDEX_COMMAND, REBUILD_COMMAND } from '../../src/command-names';
+import { VaneSearchModal } from '../../src/ui/search-modal';
 import * as generations from '../../src/storage/generation-store';
 import { reqAsPromise } from '../../src/storage/vane-db';
 import { MemoryFileSource } from '../helpers/memory-files';
 import { initWasm } from '../helpers/wasm';
 
+const notices = vi.hoisted((): string[] => []);
 vi.mock('../../src/index/spawn-worker', () => ({ spawnIndexWorker: vi.fn() }));
 vi.mock('obsidian', async (original) => ({
   ...await original<object>(),
-  TFile: class {}, SuggestModal: class {}, requestUrl: vi.fn(), setIcon: vi.fn(),
+  TFile: class {}, SuggestModal: class { setPlaceholder() {} }, requestUrl: vi.fn(), setIcon: vi.fn(),
+  Notice: class { constructor(message: string) { notices.push(message); } },
 }));
 
 let workerFailure: 'init' | 'insert' | null = null;
@@ -25,6 +29,7 @@ beforeAll(async () => {
   vi.stubGlobal('navigator', {});
 });
 beforeEach(() => {
+  notices.length = 0;
   vi.mocked(spawnIndexWorker).mockImplementation(() => {
     const host = createIndexHost((o) => new MemoryVaneIndex(o));
     const failure = workerFailure;
@@ -51,7 +56,7 @@ const configs = {
   a: { ...DEFAULT_SETTINGS, providerId: 'ollama', baseUrl: 'http://localhost:11434/v1', model: 'a', dimension: 64 },
   b: { ...DEFAULT_SETTINGS, providerId: 'ollama', baseUrl: 'http://localhost:11434/v1', model: 'b', dimension: 32 },
 };
-async function setup() {
+async function setup({ index = true, settings = configs.a } = {}) {
   const vault = `provider-atomic-${seq++}`;
   const secrets = new Map<string, string>([['vane-search-api-key', 'original-key']]);
   const source = new MemoryFileSource();
@@ -70,7 +75,7 @@ async function setup() {
     const vectors = await new FakeEmbeddingProvider(body.model === 'a' ? 64 : 32).embed(body.input, 'doc');
     return { status: 200, headers: {}, json: { data: vectors.map((v, index) => ({ index, embedding: [...v] })) } };
   };
-  const create = async (settings = configs.a) => {
+  const create = async (settings: typeof configs.a = configs.a) => {
     const plugin: any = new VaneSearchPlugin({} as any, {} as any);
     plugin.app = { appId: vault, secretStorage: {
       getSecret: (id: string) => secrets.get(id), setSecret: (id: string, value: string) => secrets.set(id, value),
@@ -89,9 +94,11 @@ async function setup() {
     await plugin.initialize();
     return plugin;
   };
-  const plugin = await create();
-  await plugin.indexVault();
-  expect(plugin.gen.generation).toBe(1);
+  const plugin = await create(settings);
+  if (index) {
+    await plugin.indexVault();
+    expect(plugin.gen.generation).toBe(1);
+  }
   return { plugin, create, source, secrets, requests,
     failNetwork: (model: string | null) => { rejectModel = model; },
     holdQuery: (p: Promise<void> | null) => { pauseQuery = p; },
@@ -430,5 +437,104 @@ describe('atomic provider replacement through the plugin controller', () => {
     await p.search.search('coffee');
     expect(s.requests.at(-1)?.auth).toBeUndefined();
     p.onunload();
+  });
+});
+
+describe('what the plugin tells the user', () => {
+  const commands = [INDEX_COMMAND, REBUILD_COMMAND];
+  const named = (text: string) => [...text.matchAll(/run "([^"]+)"/gi)].map((m) => m[1]);
+  const openAI = { ...DEFAULT_SETTINGS };
+
+  it('shows indexing progress from the start, not the previous status', async () => {
+    const s = await setup({ index: false }); const p = s.plugin;
+    p.setStatus('needs API key');
+    let release!: () => void;
+    s.holdDocs(new Promise<void>((r) => { release = r; }));
+    const run = p.indexVault();
+    await vi.waitFor(() => expect(s.requests).toHaveLength(1));
+    expect(p.status).toBe('indexing 0/2');
+    release(); await run;
+    expect(p.status).toBe('ready (2 chunks)');
+    p.onunload();
+  });
+
+  it('drops "needs API key" as soon as a local provider is selected, and brings it back', async () => {
+    const s = await setup({ index: false, settings: openAI }); const p = s.plugin;
+    s.secrets.clear();
+    const host = p.settingsHost();
+    await host.saveSettings();
+    expect(p.status).toBe('needs API key');
+    Object.assign(p.vaneSettings, configs.a);
+    await host.saveSettings();
+    expect(named(p.status)).toEqual([INDEX_COMMAND]);
+    Object.assign(p.vaneSettings, openAI);
+    await host.saveSettings();
+    expect(p.status).toBe('needs API key');
+    host.setApiKey('new-key');
+    expect(named(p.status)).toEqual([INDEX_COMMAND]);
+    host.clearApiKey();
+    expect(p.status).toBe('needs API key');
+    p.onunload();
+  });
+
+  it('keeps the ready status when settings change after indexing', async () => {
+    const s = await setup(); const p = s.plugin;
+    chooseB(p);
+    await p.settingsHost().saveSettings();
+    expect(p.status).toBe('ready (2 chunks)');
+    p.onunload();
+  });
+
+  it('Test connection finds the real dimension when the setting is wrong', async () => {
+    const s = await setup({ index: false }); const p = s.plugin;
+    p.vaneSettings.dimension = 512;
+    expect(await p.settingsHost().testConnection()).toEqual({
+      ok: true, dimension: 64, message: 'Connected — embedding dimension set to 64 (was 512)' });
+    p.vaneSettings.dimension = 64;
+    expect(await p.settingsHost().testConnection()).toEqual({ ok: true, dimension: 64, message: 'Connected' });
+    s.failNetwork('a');
+    expect((await p.settingsHost().testConnection()).ok).toBe(false);
+    p.onunload();
+  });
+
+  it('after an update asks once, by the real command name, and that command rebuilds', async () => {
+    const s = await setup();
+    s.plugin.gen.embeddingFingerprint = s.plugin.gen.embeddingFingerprint.replace(/:c\d+$/, ':c2'); // built by the previous chunker
+    await generations.saveGeneration(s.plugin.db, s.plugin.gen);
+    s.plugin.onunload(); notices.length = 0;
+    const p = await s.create();
+    expect(notices).toHaveLength(1);
+    expect(named(notices[0])).toEqual([INDEX_COMMAND]);
+    const error = await p.search.search('coffee').catch((e: Error) => e);
+    expect(named(error.message)).toEqual([INDEX_COMMAND]);
+    await p.indexVault();
+    expect((await p.search.search('coffee brewing'))[0].path).toBe('coffee.md');
+    p.onunload();
+  });
+
+  it('registers the palette commands under the names used in messages', async () => {
+    const plugin: any = new VaneSearchPlugin({} as any, {} as any);
+    const added: string[] = [];
+    Object.assign(plugin, {
+      app: { workspace: { onLayoutReady: () => {} }, secretStorage: {}, vault: {} }, loadData: async () => null,
+      addCommand: (c: { name: string }) => added.push(c.name), registerView: () => {}, addSettingTab: () => {}, addRibbonIcon: () => {},
+      addStatusBarItem: () => ({ addClass: () => {}, createSpan: () => ({ setText: () => {} }), onClickEvent: () => {} }),
+    });
+    await plugin.onload();
+    expect(added).toEqual(expect.arrayContaining(commands));
+  });
+});
+
+describe('search results', () => {
+  it('puts the preview on its own line', () => {
+    const el: any = (tag: string, text?: string) => ({ tag, text, children: [] as any[],
+      createEl(t: string, o: { text?: string } = {}) { const c = el(t, o.text); this.children.push(c); return c; } });
+    const root = el('div');
+    new VaneSearchModal({} as any, {} as any, () => '').renderSuggestion(
+      { path: 'Weekend garden.md', breadcrumb: 'Weekend garden', score: 0.68, preview: 'The tomato seedlings' }, root);
+    const [title, meta, preview] = root.children;
+    expect([title.text, meta.text]).toEqual(['Weekend garden', 'Weekend garden.md · 68%']);
+    expect(preview.tag).toBe('div'); // a block: inline text would run on from the percentage
+    expect(preview.children[0].text).toBe('The tomato seedlings');
   });
 });

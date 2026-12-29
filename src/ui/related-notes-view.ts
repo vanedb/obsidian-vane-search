@@ -7,6 +7,7 @@ import type { GenerationRecord } from '../storage/generation-store';
 import type { IndexClient } from '../index/index-client';
 import type { NoteResult, SearchService } from '../search/search-service';
 import { existsAsFile, openNoteOrNotice } from './open-note';
+import { INDEX_COMMAND } from '../command-names';
 
 export const RELATED_VIEW_TYPE = 'vane-related-notes';
 
@@ -82,14 +83,14 @@ export class RelatedNotesView extends ItemView {
       .filter(([vaneId, occ]) => occ.startsWith(prefix) && !tombstones.has(Number(vaneId)))
       .map(([, occ]) => occ);
     if (occIds.length === 0) {
-      this.renderMessage('This note isn\'t indexed yet — run "Index new and changed notes".');
+      this.renderMessage(`This note isn't indexed yet — run "${INDEX_COMMAND}".`);
       return;
     }
 
     const vectors = await this.loadVectors(db, gen, occIds);
     if (this.closed) return;
     if (vectors.length === 0) {
-      this.renderMessage('This note isn\'t indexed yet — run "Index new and changed notes".');
+      this.renderMessage(`This note isn't indexed yet — run "${INDEX_COMMAND}".`);
       return;
     }
 

@@ -128,15 +128,15 @@ describe('runFullIndex', () => {
 
   it('a shrinking chunk count tombstones the orphaned occurrence and drops its chunk row', async () => {
     const { db, source, client, gen } = await setup();
-    // Body well over MAX_EMBED_CHARS (12000): a filler run long enough that the
+    // Body just over MAX_EMBED_TOKENS (1500): a filler run long enough that the
     // marker text lands only in the SECOND chunk, never the first.
-    const filler = 'lorem ipsum '.repeat(1700); // 20400 chars
+    const filler = 'lorem ipsum '.repeat(330); // 1650 estimated tokens
     const marker = ' xylophone quokka narwhal';
     source.set('big.md', filler + marker);
     await runFullIndex({ db, source, provider, client, gen });
 
     const liveForBig = Object.entries(gen.idMap).filter(([, occ]) => occ.startsWith('big.md#'));
-    expect(liveForBig.length).toBeGreaterThanOrEqual(2);
+    expect(liveForBig).toHaveLength(2);
     const id1 = Number(liveForBig.find(([, occ]) => occ === 'big.md#1')![0]);
     expect(await searchOccurrences(client, gen, 'xylophone quokka narwhal')).toContain('big.md#1');
 

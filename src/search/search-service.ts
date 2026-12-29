@@ -1,3 +1,4 @@
+import { INDEX_COMMAND } from '../command-names';
 import type { EmbeddingProvider } from '../providers/embedding-provider';
 import type { IndexClient } from '../index/index-client';
 import type { GenerationRecord } from '../storage/generation-store';
@@ -55,7 +56,7 @@ export class SearchService {
       if (!gen) return [];
       if (fingerprint != null && fingerprint !== gen.embeddingFingerprint) {
         throw new ProviderMismatchError(
-          'This index was built with a different embedding provider. Run "Rebuild index" to re-embed with the current provider.'
+          `This index was built with a different provider or an older version of Vane Search. Run "${INDEX_COMMAND}" to rebuild it.`
         );
       }
       const [qv] = await provider.embed([query], 'query');

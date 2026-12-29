@@ -123,7 +123,8 @@ local model. Set this under **Settings → Vane Search**.
   run `ollama pull nomic-embed-text`, and switch the provider preset to Ollama
   (`http://localhost:11434/v1`, 768 dimensions). Nothing leaves your machine and
   no key is needed. Because it listens on `localhost`, this works on the machine
-  running Ollama only.
+  running Ollama only. For notes in languages other than English, choose the
+  `bge-m3` preset.
 - **Custom.** Any other OpenAI-compatible host (Mistral, Voyage, a self-hosted
   gateway): set the base URL, model, and dimension yourself. Use **Test
   connection** to confirm the endpoint and auto-fill the dimension.
@@ -131,6 +132,25 @@ local model. Set this under **Settings → Vane Search**.
 Switching provider, model, or dimension re-embeds the vault into a fresh index;
 your previous vectors are kept until the new index is ready, so a switch never
 loses your working index and a switch back is free.
+
+Long notes are split into overlapping parts small enough for a model that reads
+2,048 tokens, such as `nomic-embed-text`: roughly 3,500 characters of English or
+1,800 of Russian. A custom model with a smaller limit may ignore the end of a
+part.
+
+## Known limits
+
+- **Changes made while Obsidian is closed.** Notes added or edited by sync or
+  another program are not indexed at the next start. Run **Index new and changed
+  notes**. Deleted notes are dropped at start, and changes made while Obsidian
+  is open are picked up within seconds.
+- **Start-up time.** Each start rebuilds the search index in memory from the
+  stored vectors, without calling the provider. In a test on a 4-core Linux
+  virtual machine, 5,000 short notes took about 16 seconds. The status bar
+  shows progress.
+- **Updates that change how notes are split** need one run of **Index new and
+  changed notes**, which embeds the vault again. Vane Search shows a notice.
+  Updating from `0.0.1-rc1` is such a case.
 
 ## Mobile and multiple devices
 

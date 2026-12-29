@@ -1,6 +1,5 @@
 import { OpenAICompatProvider } from '../providers/openai-compat';
 import type { HttpPost } from '../providers/http';
-import type { EmbeddingProvider } from '../providers/embedding-provider';
 import { hash64 } from '../hash';
 
 export interface VaneSettings {
@@ -69,7 +68,7 @@ export function providerIdFor(baseUrl: string): string {
   try { return `oai:${new URL(baseUrl).host}`; } catch { return 'oai:invalid'; }
 }
 
-export function buildProvider(settings: ProviderConfig | VaneSettings, apiKey: string | null, post: HttpPost): EmbeddingProvider {
+export function buildProvider(settings: ProviderConfig | VaneSettings, apiKey: string | null, post: HttpPost): OpenAICompatProvider {
   // Fold the full baseUrl (not just host) and the query/doc prefixes into the
   // id: they are part of embedding identity and MUST change the fingerprint,
   // or switching between configs that share host/model/dimension but differ

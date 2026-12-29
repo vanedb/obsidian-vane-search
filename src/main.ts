@@ -18,6 +18,7 @@ import { reconcileDeletions, removePaths } from './indexer/reconcile';
 import { SearchService, type ChunkMeta } from './search/search-service';
 import { VaneSearchModal } from './ui/search-modal';
 import { RelatedNotesView, RELATED_VIEW_TYPE, type RelatedNotesHost } from './ui/related-notes-view';
+import { INDEX_COMMAND, REBUILD_COMMAND } from './command-names';
 import { DEFAULT_SETTINGS, buildProvider, isLocalHost, providerConfig, type VaneSettings, type ProviderConfig } from './settings/settings';
 import { VaneSettingsTab, type SettingsHost } from './settings/settings-tab';
 import { hash64 } from './hash';
@@ -63,8 +64,8 @@ export default class VaneSearchPlugin extends Plugin {
 
     // Light onload (spec): commands only; real init after layout is ready.
     this.addCommand({ id: 'open-search', name: 'Search vault semantically', callback: () => this.openSearch() });
-    this.addCommand({ id: 'index-vault', name: 'Index new and changed notes', callback: () => void this.indexVault() });
-    this.addCommand({ id: 'rebuild-index', name: 'Rebuild index from scratch', callback: () => void this.indexVault(true) });
+    this.addCommand({ id: 'index-vault', name: INDEX_COMMAND, callback: () => void this.indexVault() });
+    this.addCommand({ id: 'rebuild-index', name: REBUILD_COMMAND, callback: () => void this.indexVault(true) });
     this.addCommand({
       id: 'search-selection',
       name: 'Find notes similar to selection',
@@ -119,7 +120,7 @@ export default class VaneSearchPlugin extends Plugin {
     } catch { return null; }
   }
 
-  private providerFor(config: ProviderConfig, key: string | null): EmbeddingProvider {
+  private providerFor(config: ProviderConfig, key: string | null) {
     const revision = this.credentialRevision;
     return buildProvider(config, key, async (url, init) => {
       // Check every outgoing batch, not only the whole rebuild boundary. A
@@ -131,7 +132,7 @@ export default class VaneSearchPlugin extends Plugin {
     });
   }
 
-  private makeProvider(): EmbeddingProvider {
+  private makeProvider() {
     return this.providerFor(this.vaneSettings, this.secret());
   }
 
@@ -192,7 +193,7 @@ export default class VaneSearchPlugin extends Plugin {
   private settingsHost(): SettingsHost {
     return {
       settings: this.vaneSettings,
-      saveSettings: () => this.saveSettings(),
+      saveSettings: async () => { await this.saveSettings(); this.refreshIdleStatus(); },
       setApiKey: (key: string) => {
         this.app.secretStorage.setSecret(this.apiKeyId, key);
         this.vaneSettings.hasApiKey = true;
@@ -210,6 +211,7 @@ export default class VaneSearchPlugin extends Plugin {
           this.app.secretStorage.setSecret(this.candidateSecretId, key);
         }
         void this.saveSettings();
+        this.refreshIdleStatus();
       },
       clearApiKey: () => {
         this.credentialRevision++;
@@ -219,13 +221,17 @@ export default class VaneSearchPlugin extends Plugin {
         this.vaneSettings.hasApiKey = false;
         void this.saveSettings();
         this.provider = this.providerFor(this.gen?.providerConfig ?? this.vaneSettings, null);
+        this.refreshIdleStatus();
       },
       hasApiKey: () => !!this.secret(),
       testConnection: async () => {
         try {
-          const provider = this.makeProvider();
-          const vecs = await provider.embed(['vane search connection test'], 'query');
-          return { ok: true, dimension: vecs[0]?.length ?? provider.dimension(), message: 'Connected' };
+          const configured = this.vaneSettings.dimension;
+          const dimension = await this.makeProvider().probeDimension();
+          return {
+            ok: true, dimension,
+            message: dimension === configured ? 'Connected' : `Connected — embedding dimension set to ${dimension} (was ${configured})`,
+          };
         } catch (e) {
           const message = e instanceof EmbeddingError ? e.failure.message : String(e);
           return { ok: false, message };
@@ -238,6 +244,16 @@ export default class VaneSearchPlugin extends Plugin {
   private setStatus(s: string) {
     this.status = s;
     this.statusTextEl?.setText(`Vane: ${s}`);
+  }
+
+  /** What the status bar says while there is no index: the one thing the user still has to do. */
+  private idleStatus(): string {
+    return !isLocalHost(this.vaneSettings.baseUrl) && !this.secret() ? 'needs API key' : `no index — run "${INDEX_COMMAND}"`;
+  }
+
+  /** Settings decide the idle status, so a change must not leave the previous provider's message up. */
+  private refreshIdleStatus() {
+    if (this.search && !this.gen && !this.indexing) this.setStatus(this.idleStatus());
   }
 
   private openSearch() {
@@ -294,7 +310,7 @@ export default class VaneSearchPlugin extends Plugin {
   }
 
   /** Serializes `op` after every previously-enqueued op. Never rejects: an error here is
-   *  the failure mode for the whole live-sync path (manual "Index vault"/"Rebuild" keep
+   *  the failure mode for the whole live-sync path (the manual index commands keep
    *  their own try/catch for richer messaging), so this is the catch-all — log, surface a
    *  Notice + status, keep the chain alive for the next op. */
   private enqueue(op: () => Promise<void>): Promise<void> {
@@ -406,9 +422,10 @@ export default class VaneSearchPlugin extends Plugin {
       await saveGeneration(this.db, this.gen);
     }
     const fp = embeddingFingerprint(this.provider, CHUNKER_VERSION);
-    if (this.gen && this.gen.embeddingFingerprint !== fp) {
+    const stale = !!this.gen && this.gen.embeddingFingerprint !== fp;
+    if (stale) {
       // Provider/identity changed since last index — surface a rebuild hint (the full rebuild/keep-read-only modal is deferred to a later phase).
-      new Notice('Vane Search: index was built with a different provider — run "Index vault" to rebuild.');
+      new Notice(`Vane Search: the index was built with a different provider or an older version — run "${INDEX_COMMAND}" to rebuild it.`);
     }
 
     this.search = new SearchService({
@@ -438,13 +455,12 @@ export default class VaneSearchPlugin extends Plugin {
       });
       if (missing.length) console.warn('vane-search: drift, missing rows for', missing);
       this.setStatus(`ready (${total - missing.length} chunks)`);
-    } else if (!isLocalHost(this.vaneSettings.baseUrl) && !this.secret()) {
-      this.setStatus('needs API key');
     } else {
-      this.setStatus('no index — run "Index vault"');
+      this.setStatus(this.idleStatus());
     }
 
-    if (this.gen?.providerConfig && this.gen.embeddingFingerprint !==
+    // A stale index already got its own notice above; both at once would contradict each other.
+    if (!stale && this.gen?.providerConfig && this.gen.embeddingFingerprint !==
         embeddingFingerprint(this.makeProvider(), CHUNKER_VERSION)) {
       new Notice('Vane Search: search still uses the previous indexed provider. Rebuild to apply the provider selected in Settings.');
     }
@@ -482,6 +498,8 @@ export default class VaneSearchPlugin extends Plugin {
     // reindex on the shared `gen`/`db`/`client` state.
     await this.enqueue(async () => {
       try {
+        // The first progress report waits for a whole batch of notes, which takes minutes on a slow model.
+        this.setStatus(`indexing 0/${this.app.vault.getMarkdownFiles().length}`);
         if (revision !== this.credentialRevision) throw new Error('API key cleared before rebuild');
         const fp = embeddingFingerprint(this.providerFor(config, null), CHUNKER_VERSION);
         if (embeddingFingerprint(this.makeProvider(), CHUNKER_VERSION) !== fp) {

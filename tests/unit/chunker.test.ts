@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { chunkWholeFile, CHUNKER_VERSION, MAX_EMBED_CHARS } from '../../src/chunker/whole-file';
+import { chunkWholeFile, estimateTokens, CHUNKER_VERSION, MAX_EMBED_CHARS, MAX_EMBED_TOKENS } from '../../src/chunker/whole-file';
 
 describe('chunkWholeFile', () => {
   it('produces one chunk with title-prefixed embedded text', () => {
@@ -89,8 +89,8 @@ describe('chunkWholeFile', () => {
     expect(content.slice(c.row.offsets[0], c.row.offsets[1])).toBe('Body here');
   });
 
-  it('exports CHUNKER_VERSION 2', () => {
-    expect(CHUNKER_VERSION).toBe(2);
+  it('exports CHUNKER_VERSION 3', () => {
+    expect(CHUNKER_VERSION).toBe(3);
   });
 
   describe('bounded chunking of oversized notes', () => {
@@ -109,6 +109,7 @@ describe('chunkWholeFile', () => {
       chunks.forEach((c, i) => {
         expect(c.row.occurrenceId).toBe(`${path}#${i}`);
         expect(c.embeddedText.length).toBeLessThanOrEqual(MAX_EMBED_CHARS);
+        expect(estimateTokens(c.embeddedText)).toBeLessThanOrEqual(MAX_EMBED_TOKENS);
         expect(c.embeddedText.startsWith(`${title}\n\n`)).toBe(true);
       });
 
@@ -133,6 +134,64 @@ describe('chunkWholeFile', () => {
       const [start, end] = mid.row.offsets;
       const windowText = content.slice(start, end);
       expect(mid.embeddedText).toBe(`${title}\n\n${windowText}`);
+    });
+  });
+
+  describe('fits a 2048-token model (nomic-embed-text drops the rest silently)', () => {
+    // Token counts come from nomic-embed-text-v1.5's own tokenizer.
+    const samples: [string, string, number][] = [
+      ['English', 'The committee postponed the budget decision until spring.', 9],
+      ['Russian', 'Комитет отложил решение по бюджету до весны.', 38],
+      ['Ukrainian', 'Комітет відклав рішення щодо бюджету до весни.', 40],
+      ['Polish', 'Komisja przełożyła decyzję budżetową na wiosnę.', 22],
+      ['German', 'Der Ausschuss verschob die Haushaltsentscheidung auf das Frühjahr.', 24],
+      ['Turkish', 'Komite bütçe kararını ilkbahara kadar erteledi.', 20],
+      ['Arabic', 'أجلت اللجنة قرار الميزانية حتى الربيع.', 32],
+      ['Hebrew', 'הוועדה דחתה את ההחלטה על התקציב עד האביב.', 34],
+      ['Chinese', '委员会将预算决定推迟到春天。', 14],
+      ['Japanese', '委員会は予算の決定を春まで延期した。', 18],
+      ['Korean', '위원회는 예산 결정을 봄까지 연기했다.', 14],
+      ['Hindi', 'समिति ने बजट का निर्णय वसंत तक टाल दिया।', 29],
+      ['code', 'const total = rows.reduce((sum, r) => sum + r.price * r.qty, 0);', 29],
+      ['table', '| 2026-01-05 | 12.50 | paid | 4811 |', 17],
+      ['hash', '12e92eeffca6fa85aca3a4bdd7f4239da42e1aa901e95291ab06d56b295fdd21', 43],
+      ['uuid', '3f2b8c1e-9d47-4a60-b5e2-7c81d09fa634', 31],
+    ];
+    it.each(samples)('estimates %s high enough', (name, text, tokens) => {
+      const slack = name === 'hash' || name === 'uuid' ? 1.3 : 1; // random strings: covered by the 1500 budget
+      expect(estimateTokens(text) * slack).toBeGreaterThanOrEqual(tokens);
+      expect(MAX_EMBED_TOKENS * slack).toBeLessThan(2000);
+    });
+
+    it.each(samples)('keeps every part of a long %s note in some chunk', (_name, text) => {
+      const content = Array.from({ length: 400 }, (_, i) => `${i} ${text}`).join('\n');
+      const chunks = chunkWholeFile('Long.md', content);
+      expect(chunks.length).toBeGreaterThan(1);
+      expect(chunks[0].row.offsets[0]).toBe(0);
+      expect(chunks.at(-1)!.row.offsets[1]).toBe(content.length);
+      for (const [i, c] of chunks.entries()) {
+        expect(estimateTokens(c.embeddedText)).toBeLessThanOrEqual(MAX_EMBED_TOKENS);
+        if (i) expect(c.row.offsets[0]).toBeLessThan(chunks[i - 1].row.offsets[1]); // overlap, never a gap
+      }
+    });
+
+    it('leaves a short note as one unchanged chunk', () => {
+      const chunks = chunkWholeFile('Short.md', 'A short note.');
+      expect(chunks.map((c) => c.embeddedText)).toEqual(['Short\n\nA short note.']);
+    });
+
+    it('never splits an emoji and still ends on one', () => {
+      const content = `a${'😀'.repeat(5000)}`;
+      const chunks = chunkWholeFile('Emoji.md', content);
+      expect(chunks.length).toBeGreaterThan(1);
+      for (const c of chunks) expect(c.embeddedText).not.toMatch(/\p{Cs}/u); // no lone surrogate
+      expect(chunks.at(-1)!.row.offsets[1]).toBe(content.length);
+    });
+
+    it('bounds text the estimate counts as free', () => {
+      const chunks = chunkWholeFile('Gap.md', `start${' '.repeat(50000)}end`);
+      for (const c of chunks) expect(c.embeddedText.length).toBeLessThanOrEqual(MAX_EMBED_CHARS);
+      expect(chunks.at(-1)!.embeddedText.endsWith('end')).toBe(true);
     });
   });
 });
