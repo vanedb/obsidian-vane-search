@@ -67,8 +67,8 @@ Model assets are separate from the JavaScript bundle and IndexedDB index.
 ## Lifecycle and validation
 
 The provider reuses one lazily loaded worker. Pending operations reject when
-cancelled or disposed. Graceful disposal releases session/index references,
-with unconditional worker termination after a 1,500 ms deadline. Process RSS
+cancelled or disposed. Graceful disposal releases session/tokenizer references.
+The worker terminates after cleanup, with a 1,500 ms hard-termination fallback. Process RSS
 need not return to its initial value after a worker terminates.
 
 Run `npm run typecheck`, `npm test`, `npm run build` and
