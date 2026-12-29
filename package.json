@@ -12,11 +12,13 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
+    "@huggingface/transformers": "4.3.2",
     "@types/node": "^26.6.12",
     "@vanedb/wasm": "0.2.0",
     "esbuild": "^0.28.2",
     "fake-indexeddb": "^6.2.9",
     "obsidian": "^1.16.0",
+    "onnxruntime-web": "1.31.1",
     "typescript": "^7.1.2",
     "vite": "^8.4.6",
     "vitest": "^5.1.2"

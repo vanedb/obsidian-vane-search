@@ -32,6 +32,21 @@ const worker = await esbuild.build({
   define: { 'import.meta.url': '"file:///index.worker.js"' },
 });
 
+// Browser runtime JavaScript is bundled, while verified model/tokenizer/WASM
+// bytes are supplied from the local data cache. No worker import fetches code.
+const embeddingWorker = await esbuild.build({
+  entryPoints: ['src/providers/local-embedding.worker.ts'],
+  bundle: true,
+  format: 'iife',
+  target: 'es2022',
+  platform: 'browser',
+  conditions: ['browser', 'import', 'default'],
+  write: false,
+  minify: prod,
+  alias: { '@huggingface/transformers': './node_modules/@huggingface/transformers/dist/transformers.js' },
+  define: { 'import.meta.url': '"file:///local-embedding.worker.js"' },
+});
+
 // 2. Bundle the plugin; the worker source is injected as a compile-time string constant.
 const buildOptions = {
   entryPoints: ['src/main.ts'],
@@ -45,6 +60,7 @@ const buildOptions = {
   logLevel: 'info',
   define: {
     __INDEX_WORKER_SOURCE__: JSON.stringify(worker.outputFiles[0].text),
+    __LOCAL_EMBEDDING_WORKER_SOURCE__: JSON.stringify(embeddingWorker.outputFiles[0].text),
     __VANEDB_ENGINE_VERSION__: JSON.stringify(engineVersion),
   },
 };
