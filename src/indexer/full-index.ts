@@ -1,6 +1,6 @@
 import { getVectors, reqAsPromise, txDone, type FileRow, type VectorRow } from '../storage/vane-db';
 import type { GenerationRecord } from '../storage/generation-store';
-import { embeddingFingerprint, type EmbeddingProvider } from '../providers/embedding-provider';
+import { embeddingFingerprint, throwIfAborted, type EmbeddingProvider } from '../providers/embedding-provider';
 import type { IndexClient } from '../index/index-client';
 import { chunkWholeFile, CHUNKER_VERSION, type ChunkRow } from '../chunker/whole-file';
 import { hash64 } from '../hash';
@@ -45,8 +45,10 @@ export async function runFullIndex(deps: {
   client: IndexClient;
   gen: GenerationRecord;
   onProgress?: (done: number, total: number) => void;
+  signal?: AbortSignal;
 }): Promise<{ indexed: number; skipped: number }> {
-  const { db, source, provider, client, gen } = deps;
+  const { db, source, provider, client, gen, signal } = deps;
+  throwIfAborted(signal);
 
   // Backstop against writing a vector row keyed by `gen.embeddingFingerprint` that was
   // actually produced by a DIFFERENT provider (e.g. the live single-file reindex path
@@ -73,12 +75,14 @@ export async function runFullIndex(deps: {
   let indexed = 0, skipped = 0, done = 0;
 
   for (let start = 0; start < files.length; start += WINDOW) {
+    throwIfAborted(signal);
     const windowFiles = files.slice(start, start + WINDOW);
 
     // ---- Pass 1: plan (no network) — read, chunk, and diff every non-skipped
     // file in the window against the persisted chunk rows and `rev`. ----
     const plans: FilePlan[] = [];
     for (const f of windowFiles) {
+      throwIfAborted(signal);
       const prev = fileRows.get(f.path);
       // The generation check matters: after a provider/chunker change the new
       // generation starts empty, and a files row from the OLD generation must not
@@ -88,7 +92,11 @@ export async function runFullIndex(deps: {
       }
 
       const content = await source.read(f.path);
-      const chunks = chunkWholeFile(f.path, content);
+      throwIfAborted(signal);
+      const chunks = provider.chunkFile
+        ? await provider.chunkFile(f.path, content, { signal })
+        : chunkWholeFile(f.path, content);
+      throwIfAborted(signal);
       const changed: ChunkEntry[] = [];
       for (const c of chunks) {
         const oldRow = chunkRows.get(c.row.occurrenceId);
@@ -117,7 +125,10 @@ export async function runFullIndex(deps: {
     // the provider splits this into maxBatch/maxBatchChars requests internally,
     // so the request count tracks provider batching, not file count. ----
     const toEmbedTexts = toEmbedHashes.map((h) => textByHash.get(h)!);
-    const embedded = toEmbedTexts.length ? await provider.embed(toEmbedTexts, 'doc') : [];
+    throwIfAborted(signal);
+    const embedded = toEmbedTexts.length ? await provider.embed(toEmbedTexts, 'doc', { signal }) : [];
+    throwIfAborted(signal);
+    if (embedded.length !== toEmbedTexts.length) throw new Error('Embedding provider returned an incorrect vector count');
     const justEmbedded = new Map<string, Float32Array>();
     toEmbedHashes.forEach((h, i) => justEmbedded.set(h, embedded[i]));
 
@@ -136,6 +147,7 @@ export async function runFullIndex(deps: {
 
     // ---- Pass 4: per-file finalize, in order — unchanged from before. ----
     for (const p of plans) {
+      throwIfAborted(signal);
       const { f, content, chunks, changed } = p;
 
       if (changed.length > 0) {
@@ -153,6 +165,10 @@ export async function runFullIndex(deps: {
           entries.push({ vaneId, vector });
         }
         await client.insert(entries);
+
+        // Finish this file's metadata commit even if cancellation arrives during
+        // insert. Reusing its inserted IDs after an early return would corrupt
+        // the live graph. The next safe cancellation point is after tx2 commits.
 
         // Only now — insert succeeded — apply the tombstones, idMap changes, and the
         // id counter advance, both in `gen` and in the local `rev` map.
@@ -202,6 +218,7 @@ export async function runFullIndex(deps: {
       await txDone(tx2);
 
       deps.onProgress?.(++done, files.length);
+      throwIfAborted(signal);
     }
   }
   return { indexed, skipped };

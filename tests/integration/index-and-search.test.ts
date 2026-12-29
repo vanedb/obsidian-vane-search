@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto';
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { initWasm } from '../helpers/wasm';
 import { loopbackTransport } from '../helpers/loopback';
 import { MemoryFileSource } from '../helpers/memory-files';
@@ -10,8 +10,8 @@ import { IndexClient } from '../../src/index/index-client';
 import { MemoryVaneIndex } from '../../src/index/memory-vane-index';
 import { capacityFor } from '../../src/index/vane-index';
 import { FakeEmbeddingProvider } from '../../src/providers/fake';
-import { embeddingFingerprint } from '../../src/providers/embedding-provider';
-import { CHUNKER_VERSION } from '../../src/chunker/whole-file';
+import { embeddingFingerprint, type EmbeddingRequestOptions } from '../../src/providers/embedding-provider';
+import { CHUNKER_VERSION, chunkWholeFile } from '../../src/chunker/whole-file';
 import { runFullIndex } from '../../src/indexer/full-index';
 import { loadGenerationIntoIndex } from '../../src/indexer/load-generation';
 
@@ -48,6 +48,65 @@ async function setup() {
 }
 
 describe('runFullIndex', () => {
+  it('awaits provider chunking and persists its exact input hashes and note offsets', async () => {
+    const s = await setup();
+    const chunkFile = vi.fn(async (path: string, content: string, options?: EmbeddingRequestOptions) => {
+      expect(options?.signal).toBe(signal.signal);
+      await Promise.resolve();
+      const chunks = chunkWholeFile(path, content);
+      chunks[0].row.breadcrumb = `custom: ${path}`;
+      return chunks;
+    });
+    const custom = Object.assign(new FakeEmbeddingProvider(64), { chunkFile });
+    const signal = new AbortController();
+    await runFullIndex({ ...s, provider: custom, signal: signal.signal });
+    expect(chunkFile).toHaveBeenCalledTimes(3);
+    const expected = chunkWholeFile('coffee.md', await s.source.read('coffee.md'))[0].row;
+    const saved = await reqAsPromise<any>(s.db.transaction('chunks').objectStore('chunks').get([1, 'coffee.md#0']));
+    expect(saved).toMatchObject({ ...expected, breadcrumb: 'custom: coffee.md' });
+    await runFullIndex({ ...s, provider: custom, signal: signal.signal });
+    expect(chunkFile).toHaveBeenCalledTimes(3); // unchanged files do not tokenize again
+  });
+
+  it.each(['chunk', 'embed'] as const)('cancellation during %s leaves file metadata and vectors untouched', async (stage) => {
+    const s = await setup();
+    const controller = new AbortController();
+    const custom = Object.assign(new FakeEmbeddingProvider(64), {
+      chunkFile: async (path: string, content: string) => {
+        if (stage === 'chunk') controller.abort();
+        return chunkWholeFile(path, content);
+      },
+      embed: vi.fn(async (texts: string[], kind: 'query' | 'doc', options?: EmbeddingRequestOptions) => {
+        expect(options?.signal).toBe(controller.signal);
+        controller.abort();
+        return provider.embed(texts, kind);
+      }),
+    });
+    await expect(runFullIndex({ ...s, provider: custom, signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(Object.keys(s.gen.idMap)).toHaveLength(0);
+    for (const store of ['files', 'chunks', 'vectors']) {
+      expect(await reqAsPromise(s.db.transaction(store).objectStore(store).count())).toBe(0);
+    }
+    expect(custom.embed).toHaveBeenCalledTimes(stage === 'chunk' ? 0 : 1);
+  });
+
+  it('finishes a file commit if cancelled during graph insertion, then resumes without reusing IDs', async () => {
+    const s = await setup();
+    const controller = new AbortController();
+    const insert = s.client.insert.bind(s.client);
+    const spy = vi.spyOn(s.client, 'insert').mockImplementation(async (entries) => {
+      await insert(entries);
+      controller.abort();
+    });
+    await expect(runFullIndex({ ...s, provider, signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(await reqAsPromise(s.db.transaction('files').objectStore('files').count())).toBe(1);
+    expect(s.gen.nextVaneId).toBe(1);
+    spy.mockRestore();
+    expect(await runFullIndex({ ...s, provider })).toEqual({ indexed: 2, skipped: 1 });
+    expect(s.gen.nextVaneId).toBe(3);
+    expect((await s.client.stats()).size).toBe(3);
+  });
+
   it('indexes all files; a relevant query finds the right note', async () => {
     const { db, source, client, gen } = await setup();
     const res = await runFullIndex({ db, source, provider, client, gen });
