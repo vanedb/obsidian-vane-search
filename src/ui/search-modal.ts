@@ -3,6 +3,8 @@ import { ProviderMismatchError, type SearchService, type NoteResult } from '../s
 import { openNoteOrNotice } from './open-note';
 import { RequestGate } from './request-gate';
 import { extractPreview } from './preview';
+import { isAbortError } from '../providers/embedding-provider';
+import { LocalModelAssetError } from '../providers/local-assets';
 
 const DEBOUNCE_MS = 300;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -13,6 +15,7 @@ type SearchResult = NoteResult & { preview?: string };
 export class VaneSearchModal extends SuggestModal<SearchResult> {
   private gate = new RequestGate();
   private last: SearchResult[] = [];
+  private request: AbortController | null = null;
 
   constructor(app: App, private svc: SearchService, private indexStatus: () => string, private initialQuery?: string) {
     super(app);
@@ -30,18 +33,21 @@ export class VaneSearchModal extends SuggestModal<SearchResult> {
   }
 
   async getSuggestions(query: string): Promise<SearchResult[]> {
+    this.request?.abort();
+    const request = this.request = new AbortController();
     const token = this.gate.issue(); // issued even for empty input — invalidates in-flight searches
     if (!query.trim()) { this.last = []; return []; }
     await sleep(DEBOUNCE_MS); // debounce: newest keystroke wins
     if (!this.gate.isCurrent(token)) return this.last;
     let results: NoteResult[];
     try {
-      results = await this.svc.search(query);
+      results = await this.svc.search(query, 20, { signal: request.signal });
     } catch (e) {
+      if (isAbortError(e) || !this.gate.isCurrent(token)) return this.last;
       console.error('vane-search: search failed', e);
       if (!this.gate.isCurrent(token)) return this.last;
       this.last = [];
-      this.emptyStateText = e instanceof ProviderMismatchError
+      this.emptyStateText = e instanceof ProviderMismatchError || e instanceof LocalModelAssetError
         ? e.message
         : 'Search failed — see the developer console';
       return [];
@@ -61,6 +67,13 @@ export class VaneSearchModal extends SuggestModal<SearchResult> {
     this.last = withPreviews;
     this.emptyStateText = withPreviews.length ? '' : `No results — ${this.indexStatus()}`;
     return withPreviews;
+  }
+
+  onClose(): void {
+    this.gate.issue();
+    this.request?.abort();
+    this.request = null;
+    super.onClose();
   }
 
   /** Best-effort snippet read — a missing/paused/unreadable file must never break search. */

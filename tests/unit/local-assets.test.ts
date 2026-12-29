@@ -15,6 +15,7 @@ function harness() {
   const adapter: LocalAssetAdapter = {
     exists: async path => files.has(path),
     readBinary: async path => files.get(path)!.slice(0),
+    writeBinary: vi.fn(), mkdir: vi.fn(), rename: vi.fn(), remove: vi.fn(),
   };
   const assets = createLocalAssetService(adapter, '.obsidian/plugins/vane-search');
   const fill = () => {

@@ -1,0 +1,26 @@
+{
+  "original_copy_manifests_identical": true,
+  "copied_files": 2028,
+  "copies": {
+    "a8m": {
+      "content_unchanged": true,
+      "files": 2028,
+      "bytes": 8468661
+    },
+    "a25m": {
+      "content_unchanged": true,
+      "files": 2028,
+      "bytes": 8468661
+    },
+    "keyword": {
+      "content_unchanged": true,
+      "files": 2028,
+      "bytes": 8468661
+    }
+  },
+  "original_source": {
+    "source_unchanged": true,
+    "files": 2027,
+    "bytes": 8468310
+  }
+}

@@ -1,8 +1,37 @@
-import { describe, it, expect } from 'vitest';
-import { DEFAULT_SETTINGS, PRESETS, isLocalHost, providerIdFor, buildProvider } from '../../src/settings/settings';
+import { describe, it, expect, vi } from 'vitest';
+import { activeProviderLabel, DEFAULT_SETTINGS, PRESETS, isLocalHost, providerIdFor, buildProvider, providerConfig } from '../../src/settings/settings';
 import { embeddingFingerprint } from '../../src/providers/embedding-provider';
+import { FakeEmbeddingProvider } from '../../src/providers/fake';
+import { LOCAL_BEKKO_MODEL } from '../../src/providers/local-registry';
 
 describe('settings', () => {
+  it('persists the fixed local model pin and builds only through the injected local factory', () => {
+    const config = providerConfig({ ...DEFAULT_SETTINGS, ...PRESETS['bekko-a25m'], providerId: 'bekko-a25m', maxBatch: 1 });
+    const local = new FakeEmbeddingProvider(384);
+    const createLocal = vi.fn(() => local);
+    const post = vi.fn();
+    expect(config.model).toBe(LOCAL_BEKKO_MODEL);
+    expect(buildProvider(config, 'unused-secret', post, createLocal)).toBe(local);
+    expect(post).not.toHaveBeenCalled();
+    expect(createLocal).toHaveBeenCalledOnce();
+    expect(activeProviderLabel(config)).toBe('On this device · Bekko a25m · 384 dimensions');
+    for (const changed of [{ model: 'unversioned' }, { dimension: 768 }, { queryPrefix: 'query:' }, { docPrefix: 'passage:' }, { maxBatch: 4 }]) {
+      expect(() => buildProvider({ ...config, ...changed }, null, post, createLocal)).toThrow('Unsupported Bekko');
+    }
+    expect(createLocal).toHaveBeenCalledOnce();
+  });
+  it('shows the indexed model and endpoint without URL credentials or paths', () => {
+    expect(activeProviderLabel({ ...DEFAULT_SETTINGS, ...PRESETS['ollama-bge-m3'] }))
+      .toBe('Local endpoint: localhost:11434 · bge-m3 · 1024 dimensions');
+    expect(activeProviderLabel({ ...DEFAULT_SETTINGS, baseUrl: 'https://user:pass@example.org/private?key=test' }))
+      .toBe('Network endpoint: example.org · text-embedding-3-small · 1536 dimensions');
+  });
+
+  it('distinguishes missing and legacy indexes without guessing a provider', () => {
+    expect(activeProviderLabel(undefined)).toContain('No active index');
+    expect(activeProviderLabel(null)).toContain('Provider unknown');
+  });
+
   it('defaults to OpenAI text-embedding-3-small at 1536 dims (works on mobile)', () => {
     expect(DEFAULT_SETTINGS.providerId).toBe('openai');
     expect(DEFAULT_SETTINGS.baseUrl).toBe('https://api.openai.com/v1');

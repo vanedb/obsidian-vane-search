@@ -1,0 +1,38 @@
+{
+  "identical_chunk_input_hash_sets": true,
+  "between_model_chunk_insertion_order_identical": false,
+  "between_model_file_insertion_order_identical": false,
+  "prior_a25m_consistency": {
+    "queries": 40,
+    "source_rank_changes": 0,
+    "top1_path_changes": 0,
+    "top10_path_order_changes": 1,
+    "live_vector_payload_and_input_hash_identity": true,
+    "live_chunk_metadata_identity": true,
+    "prior_live_vectors": 17335,
+    "new_live_vectors": 17335,
+    "prior_cached_vectors": 17336,
+    "scope": "Compares hash domains using sorted input hashes plus vector bytes, and live chunk metadata. Generation/fingerprint identity is excluded because current main uses chunk schema version 2. Earlier cached count includes one orphan; prior live baseline is 17,335."
+  },
+  "paired_source_recovery": {
+    "1": {
+      "both": 14,
+      "a25m_only": 9,
+      "a8m_only": 1,
+      "neither": 16
+    },
+    "5": {
+      "both": 28,
+      "a25m_only": 5,
+      "a8m_only": 1,
+      "neither": 6
+    },
+    "10": {
+      "both": 30,
+      "a25m_only": 4,
+      "a8m_only": 1,
+      "neither": 5
+    }
+  },
+  "limits": "Generated source-recovery probes share source notes and are not independent relevance judgments. No query or note path is exported."
+}

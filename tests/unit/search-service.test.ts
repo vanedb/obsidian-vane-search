@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { SearchService, ProviderMismatchError } from '../../src/search/search-service';
 import { IndexClient, type Transport, type IndexRequest, type IndexResponse } from '../../src/index/index-client';
 import { newGeneration, type GenerationRecord } from '../../src/storage/generation-store';
@@ -31,6 +31,28 @@ const provider = new FakeEmbeddingProvider(64);
 const meta = (path: string) => ({ path, breadcrumb: path.replace('.md', '') });
 
 describe('SearchService', () => {
+  it('passes cancellation into embedding, releases the snapshot and never searches stale vectors', async () => {
+    const { client, ks } = cannedClient([{ vaneId: 0, score: 1 }], 1);
+    const gen = genWith({ 0: 'a.md#0' });
+    const abort = new AbortController();
+    const release = vi.fn();
+    const embed = vi.fn(async (_texts: string[], _kind: 'query' | 'doc', options?: { signal?: AbortSignal }) => {
+      expect(options?.signal).toBe(abort.signal);
+      abort.abort();
+      return [new Float32Array(64)];
+    });
+    const local = { id: 'test', model: 'test', dimension: () => 64, maxBatch: () => 1, embed };
+    const svc = new SearchService({
+      getProvider: () => local, client, resolve: () => meta('a.md'), getGen: () => gen,
+      getSnapshot: () => ({ provider: local, client, gen, resolve: () => meta('a.md'), release }),
+    });
+    await expect(svc.search('query', 20, { signal: abort.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(release).toHaveBeenCalledOnce();
+    expect(ks).toEqual([]);
+    await expect(svc.search('already cancelled', 20, { signal: abort.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(embed).toHaveBeenCalledOnce();
+    expect(release).toHaveBeenCalledOnce();
+  });
   it('groups chunk hits by note, score = max chunk, sorted descending', async () => {
     const { client } = cannedClient([
       { vaneId: 0, score: 0.9 }, { vaneId: 1, score: 0.8 }, { vaneId: 2, score: 0.7 },

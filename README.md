@@ -174,3 +174,11 @@ engine's in-memory DOT index only; it does not use the engine's filtered
 search or its own persistence. A later engine update requires a published
 package, a regenerated lockfile, and the same tests/build/walkthrough checks
 before release.
+
+## Experimental local desktop model
+
+The built-in Bekko a25m provider runs in a dedicated worker after an explicit
+model/runtime download. It uses token-aware 192/32 chunking and requires no API
+key or Ollama. See [setup, pinned download origins and checksum verification](LOCAL-BEKKO.md).
+Selecting it does not switch an existing search index until a successful rebuild.
+The Active search provider row shows which indexed provider currently serves queries.

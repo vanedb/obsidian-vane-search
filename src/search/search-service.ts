@@ -1,4 +1,4 @@
-import type { EmbeddingProvider } from '../providers/embedding-provider';
+import { throwIfAborted, type EmbeddingProvider, type EmbeddingRequestOptions } from '../providers/embedding-provider';
 import type { IndexClient } from '../index/index-client';
 import type { GenerationRecord } from '../storage/generation-store';
 
@@ -48,7 +48,8 @@ export class SearchService {
     };
   }
 
-  async search(query: string, limit = 20): Promise<NoteResult[]> {
+  async search(query: string, limit = 20, options?: EmbeddingRequestOptions): Promise<NoteResult[]> {
+    throwIfAborted(options?.signal);
     const snapshot = this.snapshot();
     try {
       const { gen, provider, fingerprint } = snapshot;
@@ -58,8 +59,9 @@ export class SearchService {
           'This index was built with a different embedding provider. Run "Rebuild index" to re-embed with the current provider.'
         );
       }
-      const [qv] = await provider.embed([query], 'query');
-      return await this.groupHits(qv, limit, gen, snapshot);
+      const [qv] = await provider.embed([query], 'query', options);
+      throwIfAborted(options?.signal);
+      return await this.groupHits(qv, limit, gen, snapshot, options);
     } finally { snapshot.release?.(); }
   }
 
@@ -72,7 +74,7 @@ export class SearchService {
   async searchVector(
     queryVector: Float32Array,
     limit = 20,
-    opts?: { excludePath?: string; expectedGeneration?: GenerationRecord },
+    opts?: { excludePath?: string; expectedGeneration?: GenerationRecord; signal?: AbortSignal },
   ): Promise<NoteResult[]> {
     const snapshot = this.snapshot();
     try {
@@ -90,7 +92,7 @@ export class SearchService {
     limit: number,
     gen: GenerationRecord,
     snapshot: SearchSnapshot,
-    opts?: { excludePath?: string; expectedGeneration?: GenerationRecord },
+    opts?: { excludePath?: string; expectedGeneration?: GenerationRecord; signal?: AbortSignal },
   ): Promise<NoteResult[]> {
     const tombstones = new Set(gen.tombstones);
     const floor = this.deps.getFloor ? this.deps.getFloor() : (this.deps.floor ?? -Infinity);
@@ -101,7 +103,9 @@ export class SearchService {
     // already reaches below the floor — hits arrive best-first, so nothing further can qualify.
     let k = FIRST_K;
     for (;;) {
+      throwIfAborted(opts?.signal);
       const hits = await snapshot.client.search(queryVector, k);
+      throwIfAborted(opts?.signal);
       const byNote = new Map<string, NoteResult>();
       for (const h of hits) {
         if (tombstones.has(h.vaneId) || h.score < floor) continue;
@@ -117,6 +121,7 @@ export class SearchService {
       }
       const notes = [...byNote.values()].sort((a, b) => b.score - a.score);
       const { size } = await snapshot.client.stats();
+      throwIfAborted(opts?.signal);
       const exhausted = k >= size || hits.length < k;
       const belowFloor = hits.length > 0 && hits[hits.length - 1].score < floor;
       if (notes.length >= limit || exhausted || belowFloor) {

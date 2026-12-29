@@ -1,0 +1,19 @@
+{
+  "a8m": {
+    "index_protocol_hashes_verified": true,
+    "query_protocol_hashes_verified": true,
+    "memory_rows": 36,
+    "cold_initial_state": "cold"
+  },
+  "a25m": {
+    "index_protocol_hashes_verified": true,
+    "query_protocol_hashes_verified": true,
+    "memory_rows": 36,
+    "cold_initial_state": "cold"
+  },
+  "public_data_scan": {
+    "checked_files": 7,
+    "absolute_local_paths": 0,
+    "private_result_keys": 0
+  }
+}
