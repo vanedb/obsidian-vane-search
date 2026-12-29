@@ -8,7 +8,7 @@ function harness() {
     const m = message as Record<string, unknown>; messages.push(m);
     if (m.op === 'load' || m.op === 'dispose') queueMicrotask(() => worker.onmessage?.({ data: { id: m.id, ok: true, result: { loadMs: 1 } } } as MessageEvent));
   } };
-  const assets: LocalAssetService = { cacheDir: 'cache', status: vi.fn(), load: vi.fn(async () => ({ model: new ArrayBuffer(1), wasm: new ArrayBuffer(1), tokenizer: new ArrayBuffer(1), tokenizerConfig: new ArrayBuffer(1) })) };
+  const assets: LocalAssetService = { cacheDir: 'cache', status: vi.fn(), download: vi.fn(), load: vi.fn(async () => ({ model: new ArrayBuffer(1), wasm: new ArrayBuffer(1), tokenizer: new ArrayBuffer(1), tokenizerConfig: new ArrayBuffer(1) })) };
   const factory = vi.fn(() => worker);
   const provider = new LocalBekkoProvider(assets, factory);
   const finish = (message: Record<string, unknown>, result = new Float32Array(384)) => worker.onmessage?.({ data: { id: message.id, ok: true, result } } as MessageEvent);
@@ -28,7 +28,7 @@ describe('local provider ownership', () => {
     h.finish(first); const second = await h.until('embed', 3); expect(second.text).toBe('second');
     h.finish(queryMessage); h.finish(second);
     expect(await docs).toHaveLength(2); expect(await query).toHaveLength(1);
-    expect(h.assets.load).toHaveBeenCalledTimes(1);
+    expect(h.assets.load).toHaveBeenCalledTimes(1); expect(h.assets.download).not.toHaveBeenCalled();
     await h.provider.dispose(); expect(h.worker.terminate).toHaveBeenCalledTimes(1);
   });
   it('cancels queued work and ignores its eventual response', async () => {

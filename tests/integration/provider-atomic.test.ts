@@ -6,7 +6,10 @@ import { spawnIndexWorker } from '../../src/index/spawn-worker';
 import { createIndexHost } from '../../src/index/index-host';
 import { MemoryVaneIndex } from '../../src/index/memory-vane-index';
 import { FakeEmbeddingProvider } from '../../src/providers/fake';
-import { DEFAULT_SETTINGS } from '../../src/settings/settings';
+import { DEFAULT_SETTINGS, PRESETS, isLocalProvider, type VaneSettings } from '../../src/settings/settings';
+import type { EmbeddingProvider } from '../../src/providers/embedding-provider';
+import { LOCAL_BEKKO_ID, LOCAL_BEKKO_MODEL } from '../../src/providers/local-registry';
+import { chunkWholeFile } from '../../src/chunker/whole-file';
 import * as generations from '../../src/storage/generation-store';
 import { reqAsPromise } from '../../src/storage/vane-db';
 import { MemoryFileSource } from '../helpers/memory-files';
@@ -70,7 +73,7 @@ async function setup() {
     const vectors = await new FakeEmbeddingProvider(body.model === 'a' ? 64 : 32).embed(body.input, 'doc');
     return { status: 200, headers: {}, json: { data: vectors.map((v, index) => ({ index, embedding: [...v] })) } };
   };
-  const create = async (settings = configs.a) => {
+  const create = async (settings: VaneSettings = configs.a, localFactory?: () => EmbeddingProvider) => {
     const plugin: any = new VaneSearchPlugin({} as any, {} as any);
     plugin.app = { appId: vault, secretStorage: {
       getSecret: (id: string) => secrets.get(id), setSecret: (id: string, value: string) => secrets.set(id, value),
@@ -80,7 +83,8 @@ async function setup() {
         return meta ? Object.assign(new TFile(), { path, extension: 'md', stat: meta }) : null;
       }, cachedRead: (file: TFile) => source.read(file.path),
     }, workspace: { detachLeavesOfType: () => {} } };
-    plugin.vaneSettings = { ...settings, queryPrefix: 'search_query: ', docPrefix: 'search_document: ' };
+    plugin.vaneSettings = { ...settings, ...(isLocalProvider(settings) ? {} : { queryPrefix: 'search_query: ', docPrefix: 'search_document: ' }) };
+    if (localFactory) plugin.createLocalProvider = localFactory;
     plugin.post = post;
     plugin.provider = plugin.makeProvider();
     plugin.fileSource = () => source;
@@ -430,5 +434,221 @@ describe('atomic provider replacement through the plugin controller', () => {
     await p.search.search('coffee');
     expect(s.requests.at(-1)?.auth).toBeUndefined();
     p.onunload();
+  });
+});
+
+function fakeLocalProvider() {
+  const fake = new FakeEmbeddingProvider(384);
+  const embed = fake.embed.bind(fake);
+  return Object.assign(fake, {
+    id: LOCAL_BEKKO_ID, model: LOCAL_BEKKO_MODEL, maxBatch: () => 1,
+    embed: vi.fn(embed), chunkFile: vi.fn(async (path: string, content: string) => chunkWholeFile(path, content)),
+    dispose: vi.fn(),
+  });
+}
+
+function localHarness(plugin: any) {
+  const instances: ReturnType<typeof fakeLocalProvider>[] = [];
+  function factory() {
+    const p = fakeLocalProvider();
+    instances.push(p);
+    return p;
+  }
+  plugin.createLocalProvider = factory;
+  Object.assign(plugin.vaneSettings, PRESETS['bekko-a25m'], { providerId: 'bekko-a25m', maxBatch: 1 });
+  return { instances, factory };
+}
+
+describe('local provider ownership through the plugin controller', () => {
+  it('keeps committed incremental additions searchable when indexing is cancelled during graph insertion', async () => {
+    const s = await setup(); const p = s.plugin;
+    s.source.set('tea.md', 'matcha green tea whisking ceremony');
+    const insert = p.client.insert.bind(p.client);
+    vi.spyOn(p.client, 'insert').mockImplementation(async (entries: any) => {
+      await insert(entries);
+      p.indexAbort.abort();
+    });
+    await p.indexVault();
+    expect(p.status).toBe('indexing cancelled');
+    expect((await p.search.search('matcha green tea')).map((r: any) => r.path)).toContain('tea.md');
+    p.onunload();
+  });
+
+  it('preserves a remote credential if activation commits while the plugin unloads', async () => {
+    const s = await setup(); const p = s.plugin;
+    const activate = generations.activateGeneration;
+    const spy = vi.spyOn(generations, 'activateGeneration').mockImplementation(async (db, gen) => {
+      await activate(db, gen);
+      p.onunload();
+    });
+    chooseB(p);
+    await p.indexVault(true);
+    spy.mockRestore();
+    expect(p.workers.size).toBe(0);
+    expect(p.ownedProviders.size).toBe(0);
+    const restarted = await s.create();
+    expect(restarted.gen.generation).toBe(2);
+    expect(restarted.provider.model).toBe('b');
+    await restarted.search.search('coffee');
+    expect(s.requests.at(-1)?.auth).toBe('Bearer original-key');
+    restarted.onunload();
+  });
+
+  it('uses the loaded candidate without a key or HTTP, persists its pin, and restores it without re-embedding', async () => {
+    const s = await setup(); const p = s.plugin;
+    const local = localHarness(p);
+    s.secrets.clear();
+    const requests = s.requests.length;
+    await p.indexVault(true);
+    const candidate = local.instances.find((provider) => provider.embed.mock.calls.some(([, kind]) => kind === 'doc'))!;
+    expect(candidate).toBeDefined();
+    expect(p.provider).toBe(candidate);
+    expect(candidate.dispose).not.toHaveBeenCalled();
+    expect(s.requests).toHaveLength(requests);
+    expect(p.gen.providerConfig.model).toBe(LOCAL_BEKKO_MODEL);
+    expect(p.gen.secretId).toBeUndefined();
+    expect([...p.ownedProviders]).toEqual([candidate]);
+    p.settingsHost().clearApiKey();
+    expect(p.provider).toBe(candidate);
+    expect(candidate.dispose).not.toHaveBeenCalled();
+    p.onunload();
+    expect(candidate.dispose).toHaveBeenCalledOnce();
+
+    const restarted = await s.create(configs.b, local.factory);
+    expect(restarted.provider.model).toBe(LOCAL_BEKKO_MODEL);
+    expect(restarted.provider.embed).not.toHaveBeenCalled();
+    expect((await restarted.search.search('coffee')).map((r: any) => r.path)).toContain('coffee.md');
+    expect(restarted.provider.embed.mock.calls.map(([, kind]: any[]) => kind)).toEqual(['query']);
+    expect(s.requests).toHaveLength(requests);
+    restarted.onunload();
+  });
+
+  it('retains an old local provider until its in-flight search releases the old graph', async () => {
+    const s = await setup(); const p = s.plugin;
+    localHarness(p);
+    await p.indexVault(true);
+    const old = p.provider;
+    const oldWorker = p.worker;
+    const embed = old.embed.getMockImplementation();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    old.embed.mockImplementation(async (texts: string[], kind: 'query' | 'doc') => {
+      if (kind === 'query') await held;
+      return embed(texts, kind);
+    });
+    const query = p.search.search('coffee');
+    await vi.waitFor(() => expect(p.providerLeases.get(old)).toBe(1));
+    chooseB(p);
+    await p.indexVault(true);
+    expect(p.provider.model).toBe('b');
+    expect(old.dispose).not.toHaveBeenCalled();
+    expect(oldWorker.stopped).toBe(false);
+    release();
+    expect((await query).map((r: any) => r.path)).toContain('coffee.md');
+    expect(old.dispose).toHaveBeenCalledOnce();
+    expect(oldWorker.stopped).toBe(true);
+    p.onunload();
+    expect(old.dispose).toHaveBeenCalledOnce();
+  });
+
+  it('disposes a failed local candidate and exposes missing-cache errors without replacing the active index', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const s = await setup(); const p = s.plugin;
+    const original = { gen: p.gen, provider: p.provider, client: p.client, worker: p.worker };
+    const local = localHarness(p);
+    p.createLocalProvider = () => {
+      const candidate = local.factory();
+      candidate.chunkFile.mockRejectedValue(new Error('Local model files missing. Download them in Settings.'));
+      return candidate;
+    };
+    await p.indexVault(true);
+    expect(p.status).toContain('Local model files missing');
+    expect(local.instances.length).toBeGreaterThan(0);
+    for (const provider of local.instances) expect(provider.dispose).toHaveBeenCalledOnce();
+    await oldStillWorks(p, original);
+    expect([...p.ownedProviders]).toEqual([original.provider]);
+    p.onunload();
+  });
+
+  it('cancels a candidate during tokenization without changing the active generation', async () => {
+    const s = await setup(); const p = s.plugin;
+    const original = { gen: p.gen, provider: p.provider, client: p.client, worker: p.worker };
+    const local = localHarness(p);
+    p.createLocalProvider = () => {
+      const candidate = local.factory();
+      candidate.chunkFile.mockImplementation(async (path, content) => {
+        p.indexAbort.abort();
+        return chunkWholeFile(path, content);
+      });
+      return candidate;
+    };
+    await p.indexVault(true);
+    expect(p.status).toBe('indexing cancelled');
+    await oldStillWorks(p, original);
+    for (const provider of local.instances) expect(provider.dispose).toHaveBeenCalledOnce();
+    p.onunload();
+  });
+
+  it.each([false, true])('disposes a temporary local probe provider after failure=%s', async (failure) => {
+    const s = await setup(); const p = s.plugin;
+    const active = p.provider;
+    const local = localHarness(p);
+    p.createLocalProvider = () => {
+      const candidate = local.factory();
+      if (failure) candidate.embed.mockRejectedValue(new Error('probe failed'));
+      return candidate;
+    };
+    const result = await p.settingsHost().testConnection();
+    expect(result.ok).toBe(!failure);
+    expect(local.instances).toHaveLength(1);
+    expect(local.instances[0].dispose).toHaveBeenCalledOnce();
+    expect(p.provider).toBe(active);
+    expect([...p.ownedProviders]).toEqual([active]);
+    p.onunload();
+  });
+
+  it('leases providers independently from the graph during same-model credential rotation', async () => {
+    const s = await setup(); const p = s.plugin;
+    const old = p.provider;
+    old.dispose = vi.fn();
+    const graph = p.worker;
+    let release!: () => void;
+    s.holdQuery(new Promise<void>((resolve) => { release = resolve; }));
+    const query = p.search.search('coffee');
+    await vi.waitFor(() => expect(p.providerLeases.get(old)).toBe(1));
+    p.settingsHost().setApiKey('rotated');
+    expect(p.provider).not.toBe(old);
+    expect(p.worker).toBe(graph);
+    expect(old.dispose).not.toHaveBeenCalled();
+    release(); await query;
+    expect(old.dispose).toHaveBeenCalledOnce();
+    expect(graph.stopped).toBe(false);
+    p.onunload();
+  });
+
+  it('unload rejects candidate work, disposes all providers once and keeps the previous durable generation', async () => {
+    const s = await setup(); const p = s.plugin;
+    const original = p.provider;
+    original.dispose = vi.fn();
+    const local = localHarness(p);
+    let rejectChunk: ((error: Error) => void) | undefined;
+    p.createLocalProvider = () => {
+      const candidate = local.factory();
+      candidate.chunkFile.mockImplementation(() => new Promise((_resolve, reject) => { rejectChunk = reject; }));
+      candidate.dispose.mockImplementation(() => rejectChunk?.(new DOMException('Stopped', 'AbortError')));
+      return candidate;
+    };
+    const indexing = p.indexVault(true);
+    await vi.waitFor(() => expect(rejectChunk).toBeDefined());
+    p.onunload();
+    await indexing;
+    expect(original.dispose).toHaveBeenCalledOnce();
+    for (const provider of local.instances) expect(provider.dispose).toHaveBeenCalledOnce();
+    expect(p.ownedProviders.size).toBe(0);
+    expect(p.workers.size).toBe(0);
+    const restarted = await s.create();
+    expect(restarted.gen.generation).toBe(1);
+    expect((await restarted.search.search('coffee')).map((r: any) => r.path)).toContain('coffee.md');
+    restarted.onunload();
   });
 });

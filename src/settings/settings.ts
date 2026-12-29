@@ -2,6 +2,12 @@ import { OpenAICompatProvider } from '../providers/openai-compat';
 import type { HttpPost } from '../providers/http';
 import type { EmbeddingProvider } from '../providers/embedding-provider';
 import { hash64 } from '../hash';
+import { LOCAL_BEKKO_MODEL, LOCAL_BEKKO_DIMENSION } from '../providers/local-registry';
+
+export const LOCAL_PROVIDER_ID = 'bekko-a25m';
+export function isLocalProvider(config: Pick<ProviderConfig, 'providerId'>): boolean {
+  return config.providerId === LOCAL_PROVIDER_ID;
+}
 
 export interface VaneSettings {
   providerId: string;   // preset key: 'ollama' | 'openai' | 'custom'
@@ -31,7 +37,9 @@ export interface Preset {
   queryPrefix: string; docPrefix: string; needsKey: boolean;
 }
 
-export const PRESETS: Record<'ollama' | 'ollama-bge-m3' | 'openai' | 'custom', Preset> = {
+export const PRESETS: Record<'ollama' | 'ollama-bge-m3' | 'openai' | 'custom' | 'bekko-a25m', Preset> = {
+  'bekko-a25m': { label: 'Built-in Bekko a25m · desktop (experimental)', baseUrl: '', model: LOCAL_BEKKO_MODEL,
+    dimension: LOCAL_BEKKO_DIMENSION, queryPrefix: '', docPrefix: '', needsKey: false },
   ollama: { label: 'Ollama · nomic-embed-text (English)', baseUrl: 'http://localhost:11434/v1', model: 'nomic-embed-text', dimension: 768,
     queryPrefix: 'search_query: ', docPrefix: 'search_document: ', needsKey: false },
   'ollama-bge-m3': { label: 'Ollama · bge-m3 (multilingual)', baseUrl: 'http://localhost:11434/v1', model: 'bge-m3', dimension: 1024,
@@ -58,6 +66,22 @@ export const DEFAULT_SETTINGS: VaneSettings = {
   minScore: 0,
 };
 
+// A legacy index may exist without a recorded provider. Never infer it from the form.
+export function activeProviderLabel(config: ProviderConfig | null | undefined): string {
+  if (config === undefined) return 'No active index. Index your vault to enable search.';
+  if (config === null) return 'Provider unknown for this index. Rebuild before searching.';
+  if (isLocalProvider(config)) return `On this device · Bekko a25m · ${config.dimension} dimensions`;
+  let endpoint = 'Unknown endpoint';
+  try {
+    const url = new URL(config.baseUrl);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    if (url.protocol === 'http:' || url.protocol === 'https:') {
+      endpoint = (local ? 'Local endpoint: ' : 'Network endpoint: ') + url.host;
+    }
+  } catch { /* Never display raw URLs, which may include credentials. */ }
+  return endpoint + ' · ' + config.model + ' · ' + config.dimension + ' dimensions';
+}
+
 export function isLocalHost(baseUrl: string): boolean {
   try {
     const h = new URL(baseUrl).hostname;
@@ -69,7 +93,16 @@ export function providerIdFor(baseUrl: string): string {
   try { return `oai:${new URL(baseUrl).host}`; } catch { return 'oai:invalid'; }
 }
 
-export function buildProvider(settings: ProviderConfig | VaneSettings, apiKey: string | null, post: HttpPost): EmbeddingProvider {
+export function buildProvider(settings: ProviderConfig | VaneSettings, apiKey: string | null, post: HttpPost,
+  createLocal?: () => EmbeddingProvider): EmbeddingProvider {
+  if (isLocalProvider(settings)) {
+    if (settings.model !== LOCAL_BEKKO_MODEL || settings.dimension !== LOCAL_BEKKO_DIMENSION ||
+      settings.queryPrefix !== '' || settings.docPrefix !== '' || settings.maxBatch !== 1) {
+      throw new Error('Unsupported Bekko model configuration. Select the built-in Bekko a25m preset again.');
+    }
+    if (!createLocal) throw new Error('The built-in embedding runtime is unavailable');
+    return createLocal();
+  }
   // Fold the full baseUrl (not just host) and the query/doc prefixes into the
   // id: they are part of embedding identity and MUST change the fingerprint,
   // or switching between configs that share host/model/dimension but differ

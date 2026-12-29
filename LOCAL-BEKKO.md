@@ -10,9 +10,19 @@ overlap, batch size 1 and one WASM thread. Queries have priority between documen
 calls and token-chunk yields. An executing WASM inference call is not interrupted
 immediately by cancellation.
 
-This runtime layer reads an existing verified cache. It exposes no settings
-preset or download action yet; activation and explicit download belong to the
-settings integration. Construction is lazy and performs no disk read or download.
+Select **Built-in Bekko a25m · desktop (experimental)** in Vane Search settings,
+click **Download / repair**, then **Test local model** and **Rebuild index**.
+Construction is lazy. Selecting the preset, launching Obsidian, testing and
+searching never start a download. Only the explicit download/repair action
+fetches the files below. Cached indexing and search work offline without an API
+key or Ollama. Mobile devices must use another provider.
+
+Search continues with the previous indexed provider until replacement activates
+successfully. The **Active search provider** row identifies that generation's
+provider independently of the settings form. Failed/cancelled rebuilds preserve
+the prior generation; cancelled incremental work keeps already committed files
+searchable. Switching providers or changing embedding identity requires a rebuild.
+The default remains unchanged.
 
 ## Artifact origins and verification
 
@@ -38,6 +48,18 @@ files fail closed with repair guidance; loading never downloads or substitutes
 another model. The pins establish integrity against the reviewed registry;
 they are not an independent publisher signature.
 
+
+Download/repair checks existing cached files and fetches only missing or invalid
+ones. Each response is checked before writing a uniquely named `.partial` file;
+that staged file is read back and checked again before replacing its destination.
+A failed staging check leaves an existing destination intact. Replacement removes
+an invalid destination before rename, so it is not a crash-atomic multi-file
+transaction; any interruption is caught by verification on the next load and can
+be repaired. Concurrent calls share the same download operation. Cancellation is
+checked between asynchronous steps; Obsidian's `requestUrl` cannot interrupt an
+already-started request. Plugin unload signals cancellation; the next abort
+check stops further steps, while an already-started adapter operation may finish.
+
 The cache is relative to the plugin directory:
 `<plugin-dir>/local-models/bekko-a25m-44f0b8af0f487acd0ccf1a7cb7ae7a29a6dfc09c-ort1.31.1/`.
 Model assets are separate from the JavaScript bundle and IndexedDB index.
@@ -52,6 +74,8 @@ need not return to its initial value after a worker terminates.
 Run `npm run typecheck`, `npm test`, `npm run build` and
 `node scripts/check-size.mjs`. Runtime tests cover lazy initialization,
 query/document scheduling, cancellation, failed cache loads, cleanup and the
-termination deadline. Cache tests check missing, wrong-length and wrong-digest
+termination deadline. Plugin integration tests cover generation activation,
+provider retirement/leases, unload, incremental commit ordering and search
+cancellation. Cache/download tests check missing, wrong-length and wrong-digest
 artifacts and reject cache directories that escape the plugin directory. Model
 weights are not included in the repository or JavaScript bundle.

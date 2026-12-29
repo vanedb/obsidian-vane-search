@@ -10,6 +10,7 @@
 // alongside Obsidian-glue code (e.g. `needsConsent` in consent-modal.ts).
 // None of these classes are exercised for real behavior in unit tests.
 export class App {}
+export const Platform = { isDesktopApp: true };
 
 export class Modal {
   app: App;
