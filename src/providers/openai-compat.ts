@@ -26,24 +26,36 @@ export type EmbeddingFailure = {
   kind: 'auth' | 'rate-limit' | 'network' | 'bad-response' | 'http';
   status?: number;
   retryAfterMs?: number;
+  /** One line the user can act on. Shown as is in notices, the status bar and the search window. */
   message: string;
 };
 
+/** OpenAI-compatible servers put the reason in `error.message`; anything else is shown as sent. */
+function reasonIn(bodyText: string): string {
+  try {
+    const { error } = JSON.parse(bodyText) as { error?: string | { message?: string } };
+    const reason = typeof error === 'string' ? error : error?.message;
+    if (reason) return reason.slice(0, 200);
+  } catch { /* not JSON */ }
+  return bodyText.trim().slice(0, 200);
+}
+
 export function classifyEmbeddingFailure(status: number, headers: Record<string, string>, bodyText: string): EmbeddingFailure {
   if (status === 401 || status === 403) {
-    return { kind: 'auth', status, message: `Authentication failed (HTTP ${status}). Check the API key.` };
+    return { kind: 'auth', status, message: `authentication failed (HTTP ${status}) — check the API key` };
   }
   if (status === 429) {
     const ra = headers['retry-after'] ?? headers['Retry-After'];
     const secs = ra ? Number(ra) : NaN;
     const retryAfterMs = Number.isFinite(secs) ? secs * 1000 : undefined;
-    return { kind: 'rate-limit', status, retryAfterMs, message: 'Rate limited (HTTP 429).' };
+    return { kind: 'rate-limit', status, retryAfterMs, message: 'rate limited (HTTP 429) — try again later' };
   }
-  return { kind: 'http', status, message: `Embedding request failed (HTTP ${status}): ${bodyText.slice(0, 200)}` };
+  const hint = status === 404 ? ' — check the base URL and the model' : '';
+  return { kind: 'http', status, message: `the provider answered HTTP ${status}: ${reasonIn(bodyText)}${hint}` };
 }
 
 export class EmbeddingError extends Error {
-  constructor(public failure: EmbeddingFailure) { super(failure.message); this.name = 'EmbeddingError'; }
+  constructor(public failure: EmbeddingFailure, options?: ErrorOptions) { super(failure.message, options); this.name = 'EmbeddingError'; }
 }
 
 export class OpenAICompatProvider implements EmbeddingProvider {
@@ -113,21 +125,30 @@ export class OpenAICompatProvider implements EmbeddingProvider {
     try {
       res = await this.post(url, { headers, body: JSON.stringify({ model: this.cfg.model, input }) });
     } catch (e) {
-      throw new EmbeddingError({ kind: 'network', message: `Cannot reach ${url}: ${String(e)}` });
+      throw new EmbeddingError(
+        { kind: 'network', message: `cannot reach ${this.cfg.baseUrl} — check the address and that the server is running` },
+        { cause: e },
+      );
     }
     if (res.status < 200 || res.status >= 300) {
       throw new EmbeddingError(classifyEmbeddingFailure(res.status, res.headers, typeof res.json === 'string' ? res.json : JSON.stringify(res.json)));
     }
 
-    const data = (res.json as { data?: { index?: number; embedding?: number[] }[] }).data;
-    if (!Array.isArray(data) || data.length !== input.length) {
-      throw new EmbeddingError({ kind: 'bad-response', message: `expected ${input.length} embeddings, got ${Array.isArray(data) ? data.length : 'none'} (count mismatch)` });
+    const data = (res.json as { data?: { index?: number; embedding?: number[] }[] } | null)?.data;
+    if (!Array.isArray(data)) {
+      throw new EmbeddingError({ kind: 'bad-response', message: `the reply from ${this.cfg.baseUrl} has no embeddings — check the base URL` });
+    }
+    if (data.length !== input.length) {
+      throw new EmbeddingError({ kind: 'bad-response', message: `wrong count: the provider returned ${data.length} embeddings for ${input.length} texts` });
     }
     const ordered = data.slice().sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
     return ordered.map((row, i) => {
       const emb = row.embedding;
-      if (!Array.isArray(emb) || emb.length === 0 || (dimension !== null && emb.length !== dimension)) {
-        throw new EmbeddingError({ kind: 'bad-response', message: `row ${i}: expected ${dimension === null ? 'an embedding' : `dimension ${dimension}`}, got ${Array.isArray(emb) ? emb.length : 'none'}` });
+      if (!Array.isArray(emb) || emb.length === 0) {
+        throw new EmbeddingError({ kind: 'bad-response', message: `the provider returned no embedding for text ${i}` });
+      }
+      if (dimension !== null && emb.length !== dimension) {
+        throw new EmbeddingError({ kind: 'bad-response', message: `the model returns ${emb.length} dimensions but ${dimension} is set — click "Test connection" in the settings, then index again` });
       }
       const v = new Float32Array(emb.length);
       for (let j = 0; j < emb.length; j++) {

@@ -4,6 +4,7 @@ import { IndexClient, type Transport, type IndexRequest, type IndexResponse } fr
 import { newGeneration, type GenerationRecord } from '../../src/storage/generation-store';
 import { FakeEmbeddingProvider } from '../../src/providers/fake';
 import type { EmbeddingProvider } from '../../src/providers/embedding-provider';
+import { estimateTokens, MAX_EMBED_TOKENS } from '../../src/chunker/whole-file';
 import type { IndexHit } from '../../src/index/vane-index';
 
 /** Scripted transport: returns canned hits, records requested k values. */
@@ -31,6 +32,19 @@ const provider = new FakeEmbeddingProvider(64);
 const meta = (path: string) => ({ path, breadcrumb: path.replace('.md', '') });
 
 describe('SearchService', () => {
+  it('cuts a query longer than the model reads, such as a large selection', async () => {
+    const { client } = cannedClient([], 0);
+    const sent: string[] = [];
+    const recording = new Proxy(provider, { get: (t, k) => k === 'embed'
+      ? (texts: string[], kind: 'query' | 'doc') => { sent.push(...texts); return t.embed(texts, kind); } : Reflect.get(t, k) });
+    const svc = new SearchService({ getProvider: () => recording, client, resolve: () => undefined, getGen: () => genWith({}) });
+    await svc.search('short query');
+    await svc.search('word '.repeat(60_000));
+    expect(sent[0]).toBe('short query');
+    expect(estimateTokens(sent[1])).toBeGreaterThan(MAX_EMBED_TOKENS * 0.99);
+    expect(estimateTokens(sent[1])).toBeLessThanOrEqual(MAX_EMBED_TOKENS);
+  });
+
   it('groups chunk hits by note, score = max chunk, sorted descending', async () => {
     const { client } = cannedClient([
       { vaneId: 0, score: 0.9 }, { vaneId: 1, score: 0.8 }, { vaneId: 2, score: 0.7 },

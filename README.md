@@ -18,13 +18,14 @@ The release assets Obsidian needs are `main.js`, `manifest.json`, and
 ### BRAT
 
 1. Install [BRAT](https://github.com/TfTHacker/obsidian42-brat).
-2. Run **BRAT: Add a beta plugin** and enter `vanedb/obsidian-vane-search`.
+2. Run **BRAT: Plugins: Add a beta plugin for testing**, enter
+   `vanedb/obsidian-vane-search`, and choose **Latest version**.
 3. Enable **Vane Search** under Settings → Community plugins.
 
-BRAT installs the latest stable GitHub release. For this plugin that release
-is [0.2.0](https://github.com/vanedb/obsidian-vane-search/releases/tag/0.2.0).
-The older tag `0.0.1-rc1` is a prerelease of an earlier build. Leave it
-uninstalled.
+For BRAT, **Latest version** includes prereleases: it installs a release
+candidate such as `0.2.0-rc1` until `0.2.0` is out, then updates to it. A
+version you pick by number is never updated. `0.0.1-rc1` is an old build. Do
+not pick it.
 
 ### Manual
 
@@ -32,6 +33,8 @@ uninstalled.
 2. Download these three files from the
    [0.2.0 release](https://github.com/vanedb/obsidian-vane-search/releases/tag/0.2.0)
    into that folder: `main.js`, `manifest.json`, and `LICENSE`.
+   Until it is published, use the newest `0.2.0` release candidate on the
+   [releases page](https://github.com/vanedb/obsidian-vane-search/releases).
 3. Reload Obsidian and enable **Vane Search** under Settings → Community plugins.
    If community plugins are restricted, turn Restricted mode off first.
 
@@ -41,14 +44,13 @@ After enabling, set an embedding provider (below) before your first index.
 
 Use a separate test vault or a copy of your notes. On September 23, 2026, this
 walkthrough passed in the Obsidian desktop app with six synthetic notes and
-local Ollama. The query **How should I care for young vegetables?** returned
-**Weekend garden** first (displayed score 68%), and selecting it opened that
-note. The same results survived quitting and relaunching Obsidian; edits and
-deletion were reflected in search. That recorded run bundled an earlier
-engine. This 0.2.0 release bundles published `@vanedb/wasm` 0.2.0, so
-displayed scores on the same notes can differ. The
-[acceptance record](docs/releases/0.2.0-desktop-acceptance.md) has the model,
-the full result list, and the limits of that run.
+local Ollama, and on December 30 it passed again with the 0.2.0 candidate
+build. The query **How should I care for young vegetables?** returned **Weekend
+garden** first (displayed score 68%), and selecting it opened that note. The
+same results survived quitting and relaunching Obsidian; edits and deletion
+were reflected in search. The
+[acceptance record](docs/releases/0.2.0-rc1-acceptance.md) has the builds, the
+full result list, and what was not tested.
 
 1. Install Vane Search with BRAT or the manual steps above. To build from
    this repository instead, run `npm ci && npm run build`, then
@@ -67,6 +69,10 @@ the full result list, and the limits of that run.
    six-note run it ranked first, followed by Cycling maintenance and Piano
    practice. Ranking and displayed scores can change with the model or vault
    contents; the observed result is not a guarantee for other vaults.
+
+After the first index, Vane Search keeps itself up to date: edits, new notes
+and deletions are picked up within seconds, and changes made while Obsidian was
+closed at the next start. An interrupted first index continues where it stopped.
 
 With the local Ollama preset, note text is sent only to the service on your
 machine. A connection failure usually means Ollama is stopped, the model has
@@ -99,7 +105,10 @@ git tag -a 0.2.0 -m "Vane Search 0.2.0" <reviewed-merged-commit>
 git push origin refs/tags/0.2.0
 ```
 
-Pushing this tag publishes a release. A local build or staging artifact is
+For a release candidate, tag the merged commit `0.2.0-rc1` and leave the version
+files at `0.2.0`; the workflow publishes it as a prerelease.
+
+Pushing a tag publishes a release. A local build or staging artifact is
 not the official demo release.
 
 The [`release` workflow](.github/workflows/release.yml) builds and publishes a
@@ -140,13 +149,13 @@ part.
 
 ## Known limits
 
-- **Changes made while Obsidian is closed.** Notes added or edited by sync or
-  another program are not indexed at the next start. Run **Index new and changed
-  notes**. Deleted notes are dropped at start, and changes made while Obsidian
-  is open are picked up within seconds.
+- **When the provider is down,** for example because Ollama is not running,
+  search does not work and changed notes wait. They are indexed after the next
+  edit once the provider answers, at the next start, or when you run **Index new
+  and changed notes**.
 - **Start-up time.** Each start rebuilds the search index in memory from the
   stored vectors, without calling the provider. In a test on a 4-core Linux
-  virtual machine, 5,000 short notes took about 16 seconds. The status bar
+  virtual machine, 5,000 short notes took 16 to 19 seconds. The status bar
   shows progress.
 - **Updates that change how notes are split** need one run of **Index new and
   changed notes**, which embeds the vault again. Vane Search shows a notice.
@@ -165,8 +174,8 @@ the vault through whichever provider it can reach.
   phone and paste your API key there once (keys don't sync).
 - Advanced: you can point a phone at a desktop's Ollama over your LAN or a
   private VPN (Tailscale) by launching Ollama with `OLLAMA_HOST=0.0.0.0` and
-  setting the base URL to the desktop's address. Only do this on trusted
-  networks.
+  setting the base URL to the desktop's address. A private address needs no API
+  key. Only do this on trusted networks.
 
 Vane Search never writes to your notes and sends nothing anywhere except the
 embedding endpoint you configure. There is no telemetry.

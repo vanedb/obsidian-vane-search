@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { DEFAULT_SETTINGS, PRESETS, isLocalHost, providerIdFor, buildProvider } from '../../src/settings/settings';
+import { DEFAULT_SETTINGS, PRESETS, isLocalHost, needsApiKey, providerIdFor, buildProvider } from '../../src/settings/settings';
 import { embeddingFingerprint } from '../../src/providers/embedding-provider';
 
 describe('settings', () => {
@@ -32,7 +32,17 @@ describe('settings', () => {
   it('isLocalHost recognizes localhost and 127.0.0.1, rejects remote', () => {
     expect(isLocalHost('http://localhost:11434/v1')).toBe(true);
     expect(isLocalHost('http://127.0.0.1:1234/v1')).toBe(true);
+    expect(isLocalHost('http://[::1]:11434/v1')).toBe(true);
     expect(isLocalHost('https://api.openai.com/v1')).toBe(false);
+  });
+
+  it('needsApiKey exempts this machine, the LAN and a private VPN, and nothing else', () => {
+    for (const h of ['localhost', '[::1]', '10.0.0.5', '192.168.1.20', '172.16.0.1', '172.31.9.9', '100.64.0.1', '100.127.1.1', 'desktop', 'desktop.local', 'mac.tail1234.ts.net']) {
+      expect(needsApiKey(`http://${h}:11434/v1`), h).toBe(false);
+    }
+    for (const h of ['api.openai.com', '10.example.com', '172.32.0.1', '100.63.0.1', '100.128.0.1', '192.169.0.1', '8.8.8.8', 'ts.net.example.com']) {
+      expect(needsApiKey(`https://${h}/v1`), h).toBe(true);
+    }
   });
 
   it('providerIdFor encodes the host so switching host/model re-embeds', () => {
