@@ -1,3 +1,4 @@
+import { clipQuery } from '../chunker/whole-file';
 import { INDEX_COMMAND } from '../command-names';
 import type { EmbeddingProvider } from '../providers/embedding-provider';
 import type { IndexClient } from '../index/index-client';
@@ -59,7 +60,7 @@ export class SearchService {
           `This index was built with a different provider or an older version of Vane Search. Run "${INDEX_COMMAND}" to rebuild it.`
         );
       }
-      const [qv] = await provider.embed([query], 'query');
+      const [qv] = await provider.embed([clipQuery(query)], 'query');
       return await this.groupHits(qv, limit, gen, snapshot);
     } finally { snapshot.release?.(); }
   }

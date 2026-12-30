@@ -1,10 +1,12 @@
 import { App, SuggestModal, TFile } from 'obsidian';
+import { EmbeddingError } from '../providers/openai-compat';
 import { ProviderMismatchError, type SearchService, type NoteResult } from '../search/search-service';
 import { openNoteOrNotice } from './open-note';
 import { RequestGate } from './request-gate';
 import { extractPreview } from './preview';
 
 const DEBOUNCE_MS = 300;
+const HINT = 'Type to search your notes by meaning.';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** A NoteResult plus an optional text snippet for display — local to the modal, not part of the search-service contract. */
@@ -17,6 +19,9 @@ export class VaneSearchModal extends SuggestModal<SearchResult> {
   constructor(app: App, private svc: SearchService, private indexStatus: () => string, private initialQuery?: string) {
     super(app);
     this.setPlaceholder('Semantic search…');
+    this.emptyStateText = HINT;
+    // Obsidian binds only plain Enter; with Ctrl/Cmd it opens the note in a new tab, as a click does.
+    this.scope.register(['Mod'], 'Enter', (evt) => { this.selectActiveSuggestion(evt); return false; });
   }
 
   onOpen(): void {
@@ -31,9 +36,14 @@ export class VaneSearchModal extends SuggestModal<SearchResult> {
 
   async getSuggestions(query: string): Promise<SearchResult[]> {
     const token = this.gate.issue(); // issued even for empty input — invalidates in-flight searches
-    if (!query.trim()) { this.last = []; return []; }
+    if (!query.trim()) { this.last = []; this.emptyStateText = HINT; return []; }
     await sleep(DEBOUNCE_MS); // debounce: newest keystroke wins
     if (!this.gate.isCurrent(token)) return this.last;
+    if (!this.last.length) {
+      // A local model can take seconds to load; until then the window would claim there are no results.
+      this.emptyStateText = 'Searching…';
+      this.onNoSuggestion();
+    }
     let results: NoteResult[];
     try {
       results = await this.svc.search(query);
@@ -41,8 +51,8 @@ export class VaneSearchModal extends SuggestModal<SearchResult> {
       console.error('vane-search: search failed', e);
       if (!this.gate.isCurrent(token)) return this.last;
       this.last = [];
-      this.emptyStateText = e instanceof ProviderMismatchError
-        ? e.message
+      this.emptyStateText = e instanceof ProviderMismatchError ? e.message
+        : e instanceof EmbeddingError ? `Search failed: ${e.failure.message}`
         : 'Search failed — see the developer console';
       return [];
     }
@@ -59,7 +69,8 @@ export class VaneSearchModal extends SuggestModal<SearchResult> {
     )).filter((r): r is SearchResult => r !== undefined);
     if (!this.gate.isCurrent(token)) return this.last;
     this.last = withPreviews;
-    this.emptyStateText = withPreviews.length ? '' : `No results — ${this.indexStatus()}`;
+    const status = this.indexStatus();
+    this.emptyStateText = status.startsWith('ready') ? 'No results' : `No results — ${status}`;
     return withPreviews;
   }
 

@@ -19,7 +19,7 @@ import { SearchService, type ChunkMeta } from './search/search-service';
 import { VaneSearchModal } from './ui/search-modal';
 import { RelatedNotesView, RELATED_VIEW_TYPE, type RelatedNotesHost } from './ui/related-notes-view';
 import { INDEX_COMMAND, REBUILD_COMMAND } from './command-names';
-import { DEFAULT_SETTINGS, buildProvider, isLocalHost, providerConfig, type VaneSettings, type ProviderConfig } from './settings/settings';
+import { DEFAULT_SETTINGS, buildProvider, needsApiKey, providerConfig, type VaneSettings, type ProviderConfig } from './settings/settings';
 import { VaneSettingsTab, type SettingsHost } from './settings/settings-tab';
 import { hash64 } from './hash';
 import { ConsentModal, needsConsent } from './ui/consent-modal';
@@ -44,6 +44,8 @@ export default class VaneSearchPlugin extends Plugin {
   private indexing = false;
   private unloaded = false;
   private indexReady = false;
+  /** Some changed notes could not be embedded; the next one that can is followed by a catch-up. */
+  private behind = false;
   private initDone: Promise<void> = Promise.resolve();
   /** Single serialization point: every reconcile/reindex — manual command or live vault
    *  event — runs as one link in this chain, so none of them ever overlap. */
@@ -97,7 +99,6 @@ export default class VaneSearchPlugin extends Plugin {
     this.unloaded = true;
     for (const d of this.pathDebouncers.values()) d.cancel();
     this.pathDebouncers.clear();
-    this.app.workspace.detachLeavesOfType(RELATED_VIEW_TYPE);
     for (const worker of this.workers.keys()) this.stopWorker(worker);
     this.db?.close();
   }
@@ -248,7 +249,7 @@ export default class VaneSearchPlugin extends Plugin {
 
   /** What the status bar says while there is no index: the one thing the user still has to do. */
   private idleStatus(): string {
-    return !isLocalHost(this.vaneSettings.baseUrl) && !this.secret() ? 'needs API key' : `no index — run "${INDEX_COMMAND}"`;
+    return needsApiKey(this.vaneSettings.baseUrl) && !this.secret() ? 'needs API key' : `no index — run "${INDEX_COMMAND}"`;
   }
 
   /** Settings decide the idle status, so a change must not leave the previous provider's message up. */
@@ -315,30 +316,51 @@ export default class VaneSearchPlugin extends Plugin {
    *  Notice + status, keep the chain alive for the next op. */
   private enqueue(op: () => Promise<void>): Promise<void> {
     this.work = this.work.then(op).catch((e) => {
+      if (this.unloaded) return;
       console.error('vane-search: background sync failed', e);
-      if (!this.unloaded) {
-        this.setStatus('sync failed — see console');
-        new Notice('Vane Search: keeping the index in sync failed — see the developer console.');
-      }
+      const why = e instanceof EmbeddingError ? e.failure.message : 'see the developer console';
+      this.setStatus(`sync failed — ${why}`);
+      // One notice per outage, not one per edit.
+      if (!this.behind) new Notice(`Vane Search: could not index changed notes: ${why}. They will be indexed after your next edit once this is fixed.`);
+      this.behind = true;
     });
     return this.work;
   }
 
-  /** Re-embeds/tombstones exactly one file via the same `runFullIndex` used for the full
-   *  vault index — no separate per-file indexer, just a FileSource that lists one path. */
-  private async reindexFile(path: string) {
-    if (this.unloaded || !this.indexReady || !this.db || !this.client || !this.gen) return;
+  /** Embeds the new and changed notes of `source` into the live index, through the same
+   *  `runFullIndex` as the index command. Returns how many it embedded. */
+  private async syncFrom(source: FileSource, onProgress?: (done: number, total: number) => void): Promise<number> {
+    if (this.unloaded || !this.indexReady || !this.db || !this.client || !this.gen) return 0;
     // Legacy indexes whose provider identity cannot be reconstructed remain read-only.
     // A normal provider switch keeps the old matching provider until activation.
-    if (embeddingFingerprint(this.provider, CHUNKER_VERSION) !== this.gen.embeddingFingerprint) return;
+    if (embeddingFingerprint(this.provider, CHUNKER_VERSION) !== this.gen.embeddingFingerprint) return 0;
+    // After "Clear key", edits must not go to the provider unauthenticated.
+    if (needsApiKey((this.gen.providerConfig ?? this.vaneSettings).baseUrl) && !this.secret(this.gen.secretId)) {
+      this.behind = true;
+      return 0;
+    }
+    try {
+      const { indexed } = await runFullIndex({
+        db: this.db, source, provider: this.provider, client: this.client, gen: this.gen, onProgress,
+      });
+      if (!this.unloaded) this.setStatus(`ready (${Object.keys(this.gen.idMap).length} chunks)`);
+      return indexed;
+    } finally {
+      if (!this.unloaded) await this.refreshChunkMeta(); // a failure part-way still indexed the notes before it
+    }
+  }
+
+  /** Indexes what changed while Obsidian was closed or the provider could not be reached. */
+  private async catchUp() {
+    this.behind = false; // set again if this fails
+    await this.syncFrom(this.fileSource(), (done, total) => this.setStatus(`updating ${done}/${total}`));
+  }
+
+  private async reindexFile(path: string) {
     const af = this.app.vault.getAbstractFileByPath(path);
     if (!(af instanceof TFile)) return; // gone already — the delete/rename handler owns this path now
-    await runFullIndex({
-      db: this.db, source: this.singleFileSource(af), provider: this.provider,
-      client: this.client, gen: this.gen,
-    });
-    await this.refreshChunkMeta();
-    if (!this.unloaded) this.setStatus(`ready (${Object.keys(this.gen.idMap).length} chunks)`);
+    const indexed = await this.syncFrom(this.singleFileSource(af));
+    if (indexed && this.behind) void this.enqueue(() => this.catchUp());
   }
 
   /** Tombstones every occurrence still mapped under `path` — a targeted single-path
@@ -403,6 +425,13 @@ export default class VaneSearchPlugin extends Plugin {
 
   private async refreshChunkMeta() {
     if (this.db && this.gen) this.chunkMeta = await this.readChunkMeta(this.gen);
+    this.refreshRelated();
+  }
+
+  private refreshRelated() {
+    for (const { view } of this.app.workspace.getLeavesOfType(RELATED_VIEW_TYPE)) {
+      if (view instanceof RelatedNotesView) view.refresh();
+    }
   }
 
   private async initialize() {
@@ -465,6 +494,8 @@ export default class VaneSearchPlugin extends Plugin {
       new Notice('Vane Search: search still uses the previous indexed provider. Rebuild to apply the provider selected in Settings.');
     }
     this.registerVaultSync();
+    this.refreshRelated();
+    void this.enqueue(() => this.catchUp());
   }
 
   private async indexVault(force = false) {
@@ -476,7 +507,7 @@ export default class VaneSearchPlugin extends Plugin {
     const requestedKeyRevision = this.keyRevision;
     const revision = this.credentialRevision;
     const baseUrl = config.baseUrl;
-    if (!isLocalHost(baseUrl) && !requestedKey) {
+    if (needsApiKey(baseUrl) && !requestedKey) {
       new Notice('Vane Search: set your API key in Settings → Vane Search to start indexing.');
       this.setStatus('needs API key');
       return;
@@ -544,6 +575,7 @@ export default class VaneSearchPlugin extends Plugin {
             // the activation transaction is committing. Never revive a captured key.
             this.provider = this.providerFor(config, this.secret(gen.secretId));
             this.chunkMeta = meta;
+            this.refreshRelated();
             this.indexReady = true;
             this.candidateSecretId = undefined;
             this.candidateFingerprint = undefined;
@@ -562,13 +594,17 @@ export default class VaneSearchPlugin extends Plugin {
             throw e;
           }
         } else {
-          res = await runFullIndex({
-            db: this.db!, source: this.fileSource(), provider: this.provider,
-            client: this.client!, gen: this.gen,
-            onProgress: (done, total) => this.setStatus(`indexing ${done}/${total}`),
-          });
-          await this.refreshChunkMeta();
+          try {
+            res = await runFullIndex({
+              db: this.db!, source: this.fileSource(), provider: this.provider,
+              client: this.client!, gen: this.gen,
+              onProgress: (done, total) => this.setStatus(`indexing ${done}/${total}`),
+            });
+          } finally {
+            if (!this.unloaded) await this.refreshChunkMeta(); // a failure part-way still indexed the notes before it
+          }
         }
+        this.behind = false;
         if (!this.unloaded) {
           this.setStatus(`ready (${Object.keys(this.gen!.idMap).length} chunks)`);
           new Notice(`Vane Search: indexed ${res.indexed}, unchanged ${res.skipped}`);
@@ -577,15 +613,8 @@ export default class VaneSearchPlugin extends Plugin {
         console.error('vane-search: indexing failed', e);
         if (!this.unloaded) {
           if (e instanceof EmbeddingError) {
-            const userMsg = (
-              e.failure.kind === 'auth' ? 'authentication failed — check the API key' :
-              e.failure.kind === 'rate-limit' ? 'rate limited, try again later' :
-              e.failure.kind === 'network' ? `cannot reach ${baseUrl}` :
-              e.failure.kind === 'bad-response' ? 'unexpected response from the provider' :
-              e.failure.message
-            );
-            this.setStatus(`indexing failed — ${userMsg}`);
-            new Notice(`Vane Search: ${userMsg}`);
+            this.setStatus(`indexing failed — ${e.failure.message}`);
+            new Notice(`Vane Search: ${e.failure.message}`);
           } else {
             this.setStatus('indexing failed — see console');
             new Notice('Vane Search: indexing failed — see the developer console.');

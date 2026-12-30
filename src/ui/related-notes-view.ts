@@ -27,6 +27,7 @@ export interface RelatedNotesHost {
 
 export class RelatedNotesView extends ItemView {
   private closed = false;
+  private shown = '';
   private recomputeDebounced = debounce(() => void this.recompute(), DEBOUNCE_MS, true);
 
   constructor(leaf: WorkspaceLeaf, private host: RelatedNotesHost) {
@@ -39,6 +40,7 @@ export class RelatedNotesView extends ItemView {
 
   async onOpen(): Promise<void> {
     this.closed = false;
+    this.shown = '';
     this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.recomputeDebounced()));
     this.registerEvent(this.app.workspace.on('file-open', () => this.recomputeDebounced()));
     await this.recompute();
@@ -47,6 +49,9 @@ export class RelatedNotesView extends ItemView {
   async onClose(): Promise<void> {
     this.closed = true;
   }
+
+  /** The plugin calls this whenever the index changes, so the list follows edits and a finished index. */
+  refresh(): void { this.recomputeDebounced(); }
 
   /** Every async path funnels through here so a thrown error renders a message, never bubbles. */
   private async recompute(): Promise<void> {
@@ -64,8 +69,12 @@ export class RelatedNotesView extends ItemView {
     const gen = this.host.getGen();
     const client = this.host.getClient();
     const search = this.host.getSearch();
-    if (!db || !gen || !client || !search) {
+    if (!db || !client || !search) {
       this.renderMessage('Vane Search is still starting.');
+      return;
+    }
+    if (!gen) {
+      this.renderMessage(`There is no index yet — run "${INDEX_COMMAND}".`);
       return;
     }
 
@@ -121,6 +130,7 @@ export class RelatedNotesView extends ItemView {
 
   private renderMessage(text: string): void {
     if (this.closed) return;
+    this.shown = '';
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass('vane-related-view');
@@ -129,6 +139,10 @@ export class RelatedNotesView extends ItemView {
 
   private render(results: NoteResult[]): void {
     if (this.closed) return;
+    // Redrawing an unchanged list would reset its scroll position on every edit.
+    const key = JSON.stringify(results);
+    if (key === this.shown) return;
+    this.shown = key;
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass('vane-related-view');

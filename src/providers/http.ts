@@ -15,6 +15,9 @@ export function requestUrlPost(
 ): HttpPost {
   return async (url, init) => {
     const r = await requestUrl({ url, method: 'POST', headers: init.headers, body: init.body, throw: false });
-    return { status: r.status, json: r.json, headers: r.headers ?? {} };
+    // Obsidian's `json` is a getter that throws on a non-JSON body, such as an HTML error page.
+    let json: unknown;
+    try { json = r.json; } catch { json = r.text; }
+    return { status: r.status, json, headers: r.headers ?? {} };
   };
 }

@@ -11,13 +11,13 @@ export interface FileSource { list(): FileMeta[]; read(path: string): Promise<st
 type ChunkEntry = { row: ChunkRow; embeddedText: string };
 
 /**
- * Files are processed in windows of this size (not all at once) to bound
- * memory: within a window we read+chunk every file, embed the whole window's
- * worth of unique texts in ONE provider.embed() call (the provider internally
- * splits that into maxBatch/maxBatchChars requests), then finalize files one
- * at a time. This turns "N files ⇒ N embedding round-trips" into "N files ⇒
- * N/WINDOW planning passes, each driving O(1) embed() calls" — the request
- * count tracks the provider's own batching, not the file count.
+ * Files are planned in windows of this size (not all at once) to bound memory:
+ * within a window we read+chunk every file and embed its unique texts in
+ * request-sized batches (provider.maxBatch()) that span files, so the request
+ * count tracks the provider's batching, not the file count. Each batch is
+ * saved, and every file it completes is finalized, before the next request:
+ * on a slow model one window can take many minutes, and quitting or losing
+ * the provider must cost at most one request, not the window.
  */
 const WINDOW = 128;
 
@@ -34,9 +34,8 @@ interface FilePlan {
  *   2. the live index insert happens next (volatile — rebuilt from IDB on restart),
  *   3. chunk metadata, the file row and generation record commit LAST, in one transaction.
  * A crash at any point leaves the store consistent: a file is "indexed" only if step 3 committed.
- * This holds per file even though embedding (step 1a/1b) is now batched across a whole
- * WINDOW of files: every file's step-1b write happens before ANY file in the window
- * reaches step 2, and step 2/3 still run one file at a time, in order, exactly as before.
+ * This holds per file even though embedding batches span files: a file reaches step 2 only
+ * once every vector it needs is committed, and step 2/3 run one file at a time, in order.
  */
 export async function runFullIndex(deps: {
   db: IDBDatabase;
@@ -98,8 +97,7 @@ export async function runFullIndex(deps: {
     }
 
     // ---- Pass 2: collect this window's changed chunks, deduped by inputHash
-    // (identical embedded text embeds once, same as before — just window-wide
-    // instead of file-wide). ----
+    // (identical embedded text embeds once). ----
     const textByHash = new Map<string, string>();
     for (const p of plans) {
       for (const c of p.changed) {
@@ -110,34 +108,10 @@ export async function runFullIndex(deps: {
 
     // Which of those already have a stored vector? Batched inside one readonly transaction
     // instead of one transaction per hash.
-    const storedVectors = await getVectors(db, gen.embeddingFingerprint, uniqueHashes);
-    const toEmbedHashes = uniqueHashes.filter((h) => !storedVectors.has(h));
+    const vectors = await getVectors(db, gen.embeddingFingerprint, uniqueHashes);
+    const toEmbedHashes = uniqueHashes.filter((h) => !vectors.has(h));
 
-    // ---- Pass 3: embed the whole window's missing unique texts in ONE call —
-    // the provider splits this into maxBatch/maxBatchChars requests internally,
-    // so the request count tracks provider batching, not file count. ----
-    const toEmbedTexts = toEmbedHashes.map((h) => textByHash.get(h)!);
-    const embedded = toEmbedTexts.length ? await provider.embed(toEmbedTexts, 'doc') : [];
-    const justEmbedded = new Map<string, Float32Array>();
-    toEmbedHashes.forEach((h, i) => justEmbedded.set(h, embedded[i]));
-
-    // Step 1b: immutable vectors for the WHOLE window commit together, before
-    // anything in the window references them — one batched transaction rather
-    // than one per chunk.
-    if (plans.length) {
-      const tx1 = db.transaction('vectors', 'readwrite');
-      const vStore = tx1.objectStore('vectors');
-      toEmbedHashes.forEach((h, i) => vStore.put(
-        { fingerprint: gen.embeddingFingerprint, inputHash: h, vector: embedded[i] } satisfies VectorRow));
-      await txDone(tx1);
-    }
-
-    const vectorFor = (inputHash: string): Float32Array => justEmbedded.get(inputHash) ?? storedVectors.get(inputHash)!;
-
-    // ---- Pass 4: per-file finalize, in order — unchanged from before. ----
-    for (const p of plans) {
-      const { f, content, chunks, changed } = p;
-
+    const finalize = async ({ f, content, chunks, changed }: FilePlan) => {
       if (changed.length > 0) {
         // Step 2: build entries and the planned generation mutations WITHOUT touching
         // `gen` yet — if client.insert rejects (worker crash), `gen` and `rev` must be
@@ -146,7 +120,7 @@ export async function runFullIndex(deps: {
         const entries: { vaneId: number; vector: Float32Array }[] = [];
         const planned: { old: number | undefined; vaneId: number; occurrenceId: string }[] = [];
         for (const c of changed) {
-          const vector = vectorFor(c.row.inputHash);
+          const vector = vectors.get(c.row.inputHash)!;
           const old = rev.get(c.row.occurrenceId);
           const vaneId = nextId++;
           planned.push({ old, vaneId, occurrenceId: c.row.occurrenceId });
@@ -202,6 +176,29 @@ export async function runFullIndex(deps: {
       await txDone(tx2);
 
       deps.onProgress?.(++done, files.length);
+    };
+
+    // ---- Pass 3: embed one request's worth at a time, save it, then finalize, in
+    // order, every file whose vectors are now all stored. ----
+    let next = 0;
+    const finalizeReady = async () => {
+      while (next < plans.length && plans[next].changed.every((c) => vectors.has(c.row.inputHash))) {
+        await finalize(plans[next++]);
+      }
+    };
+    await finalizeReady();
+    const batch = Math.max(1, provider.maxBatch());
+    for (let i = 0; i < toEmbedHashes.length; i += batch) {
+      const hashes = toEmbedHashes.slice(i, i + batch);
+      const embedded = await provider.embed(hashes.map((h) => textByHash.get(h)!), 'doc');
+      // Step 1b: immutable vectors commit before anything references them.
+      const tx1 = db.transaction('vectors', 'readwrite');
+      const vStore = tx1.objectStore('vectors');
+      hashes.forEach((h, j) => vStore.put(
+        { fingerprint: gen.embeddingFingerprint, inputHash: h, vector: embedded[j] } satisfies VectorRow));
+      await txDone(tx1);
+      hashes.forEach((h, j) => vectors.set(h, embedded[j]));
+      await finalizeReady();
     }
   }
   return { indexed, skipped };

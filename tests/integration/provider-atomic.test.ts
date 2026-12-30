@@ -9,6 +9,7 @@ import { FakeEmbeddingProvider } from '../../src/providers/fake';
 import { DEFAULT_SETTINGS } from '../../src/settings/settings';
 import { INDEX_COMMAND, REBUILD_COMMAND } from '../../src/command-names';
 import { VaneSearchModal } from '../../src/ui/search-modal';
+import { RelatedNotesView } from '../../src/ui/related-notes-view';
 import * as generations from '../../src/storage/generation-store';
 import { reqAsPromise } from '../../src/storage/vane-db';
 import { MemoryFileSource } from '../helpers/memory-files';
@@ -18,7 +19,7 @@ const notices = vi.hoisted((): string[] => []);
 vi.mock('../../src/index/spawn-worker', () => ({ spawnIndexWorker: vi.fn() }));
 vi.mock('obsidian', async (original) => ({
   ...await original<object>(),
-  TFile: class {}, SuggestModal: class { setPlaceholder() {} }, requestUrl: vi.fn(), setIcon: vi.fn(),
+  TFile: class {}, SuggestModal: class { constructor(public app: unknown) {} scope = { registered: [] as unknown[], register(...a: unknown[]) { this.registered.push(a); } }; setPlaceholder() {} onNoSuggestion() {} }, requestUrl: vi.fn(), setIcon: vi.fn(),
   Notice: class { constructor(message: string) { notices.push(message); } },
 }));
 
@@ -84,7 +85,7 @@ async function setup({ index = true, settings = configs.a } = {}) {
         const meta = source.list().find((f) => f.path === path);
         return meta ? Object.assign(new TFile(), { path, extension: 'md', stat: meta }) : null;
       }, cachedRead: (file: TFile) => source.read(file.path),
-    }, workspace: { detachLeavesOfType: () => {} } };
+    }, workspace: { getLeavesOfType: () => [] } };
     plugin.vaneSettings = { ...settings, queryPrefix: 'search_query: ', docPrefix: 'search_document: ' };
     plugin.post = post;
     plugin.provider = plugin.makeProvider();
@@ -522,6 +523,220 @@ describe('what the plugin tells the user', () => {
     });
     await plugin.onload();
     expect(added).toEqual(expect.arrayContaining(commands));
+  });
+});
+
+describe('keeping the index in step with the vault', () => {
+  const top = async (p: any, query: string) => (await p.search.search(query))[0]?.path;
+  const edit = (p: any, path: string) => p.enqueue(() => p.reindexFile(path));
+  /** `work` grows while it runs: a recovered edit queues the catch-up behind itself. */
+  const settled = async (p: any) => { let w; do { w = p.work; await w; } while (w !== p.work); };
+
+  it('indexes notes added or edited while Obsidian was closed, and only those', async () => {
+    const s = await setup();
+    s.plugin.onunload();
+    s.source.set('coffee.md', 'zebra crossing', 2);
+    s.source.set('new.md', 'giraffe neck', 2);
+    const before = s.requests.length;
+    const p = await s.create(); await settled(p);
+    expect(s.requests.slice(before).flatMap((r) => r.input)).toEqual([
+      'search_document: coffee\n\nzebra crossing', 'search_document: new\n\ngiraffe neck']);
+    expect(p.status).toBe('ready (3 chunks)');
+    expect(await top(p, 'zebra crossing')).toBe('coffee.md');
+    expect(await top(p, 'giraffe neck')).toBe('new.md');
+    p.onunload();
+    const sent = s.requests.length;
+    const again = await s.create(); await settled(again);
+    expect(s.requests).toHaveLength(sent); // nothing changed: nothing is sent at start
+    again.onunload();
+  });
+
+  it('gives one notice per outage and indexes the missed notes once the provider answers', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const s = await setup(); const p = s.plugin;
+    notices.length = 0;
+    s.failNetwork('a');
+    s.source.set('coffee.md', 'zebra crossing', 2); await edit(p, 'coffee.md');
+    s.source.set('new.md', 'giraffe neck', 2); await edit(p, 'new.md');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain('cannot reach http://localhost:11434/v1');
+    expect(p.status).toContain('cannot reach http://localhost:11434/v1');
+    s.failNetwork(null);
+    s.source.set('bread.md', 'walrus tusk', 2); await edit(p, 'bread.md'); await settled(p);
+    expect(p.status).toBe('ready (3 chunks)');
+    expect(await top(p, 'zebra crossing')).toBe('coffee.md');
+    expect(await top(p, 'giraffe neck')).toBe('new.md');
+    s.failNetwork('a');
+    s.source.set('bread.md', 'otter pond', 3); await edit(p, 'bread.md');
+    expect(notices).toHaveLength(2); // a new outage is announced again
+    p.onunload();
+  });
+
+  it('starting while the provider is down keeps the index, says so once, and only if a note is waiting', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const s = await setup(); s.plugin.onunload(); notices.length = 0;
+    s.failNetwork('a');
+    let p = await s.create(); await settled(p);
+    expect([p.status, ...notices]).toEqual(['ready (2 chunks)']);
+    p.onunload();
+    s.source.set('new.md', 'giraffe neck', 2);
+    p = await s.create(); await settled(p);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain('cannot reach');
+    s.failNetwork(null);
+    expect(await top(p, 'coffee brewing')).toBe('coffee.md');
+    s.source.set('coffee.md', 'zebra crossing', 2); await edit(p, 'coffee.md'); await settled(p);
+    expect(await top(p, 'giraffe neck')).toBe('new.md');
+    p.onunload();
+  });
+
+  it('sends nothing to a remote provider after its key is cleared', async () => {
+    const remote = { ...configs.a, providerId: 'custom', baseUrl: 'https://api.example.com/v1', consentedHosts: ['api.example.com'] };
+    const s = await setup({ settings: remote }); const p = s.plugin;
+    p.settingsHost().clearApiKey();
+    const before = s.requests.length;
+    s.source.set('coffee.md', 'private edit', 2); await edit(p, 'coffee.md');
+    expect(s.requests).toHaveLength(before);
+    p.settingsHost().setApiKey('new-key');
+    s.source.set('bread.md', 'walrus tusk', 2); await edit(p, 'bread.md'); await settled(p);
+    expect(await top(p, 'private edit')).toBe('coffee.md'); // the skipped edit follows
+    p.onunload();
+  });
+
+  it('indexes against a server on the local network without an API key', async () => {
+    const s = await setup({ index: false, settings: { ...configs.a, baseUrl: 'http://192.168.1.20:11434/v1', consentedHosts: ['192.168.1.20:11434'] } });
+    s.secrets.clear();
+    await s.plugin.indexVault();
+    expect(s.plugin.status).toBe('ready (2 chunks)');
+    s.plugin.onunload();
+  });
+
+  it('reports progress after every request, and an interrupted first index resumes', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const s = await setup({ index: false }); const p = s.plugin;
+    for (let i = 0; i < 4; i++) s.source.set(`n${i}.md`, `note number ${i}`);
+    p.vaneSettings.maxBatch = 2;
+    const seen: string[] = [];
+    const post = p.post; let calls = 0;
+    p.post = async (url: string, init: any) => {
+      seen.push(p.status);
+      if (++calls === 3) p.onunload(); // quit while the last of three requests is running
+      return post(url, init);
+    };
+    await p.indexVault();
+    expect(seen).toEqual(['indexing 0/6', 'indexing 2/6', 'indexing 4/6']);
+    const restarted = await s.create();
+    const before = s.requests.length;
+    await restarted.indexVault();
+    expect(s.requests.slice(before).flatMap((r) => r.input)).toHaveLength(2); // four of six were already stored
+    expect(restarted.status).toBe('ready (6 chunks)');
+    restarted.onunload();
+  });
+
+  it('notes indexed before a failure part-way are searchable', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const s = await setup(); const p = s.plugin;
+    p.provider = p.providerFor({ ...p.vaneSettings, maxBatch: 1 }, null);
+    s.source.set('n0.md', 'zebra crossing'); s.source.set('n1.md', 'giraffe neck');
+    const post = p.post; let calls = 0;
+    p.post = async (url: string, init: any) => { if (++calls === 2) throw new Error('down'); return post(url, init); };
+    await p.indexVault();
+    expect(p.status).toContain('indexing failed');
+    expect(await top(p, 'zebra crossing')).toBe('n0.md');
+    p.onunload();
+  });
+
+  it('refreshes an open Related notes panel after an edit and after a rebuild', async () => {
+    const s = await setup(); const p = s.plugin;
+    const view: any = new RelatedNotesView({} as any, p.relatedNotesHost());
+    view.refresh = vi.fn();
+    Object.assign(p.app.workspace, { getLeavesOfType: () => [{ view }] });
+    s.source.set('coffee.md', 'zebra crossing', 2); await edit(p, 'coffee.md');
+    expect(view.refresh).toHaveBeenCalledTimes(1);
+    await p.indexVault(true);
+    expect(view.refresh).toHaveBeenCalledTimes(2);
+    p.onunload();
+  });
+
+  it('redraws the Related notes panel only when the list changed', () => {
+    const view: any = new RelatedNotesView({} as any, {} as any);
+    let drawn = 0;
+    const el = (): any => ({ empty: () => { drawn++; }, addClass: () => {}, addEventListener: () => {}, createEl: () => el() });
+    view.contentEl = el();
+    const list = [{ path: 'a.md', breadcrumb: 'a', score: 0.5 }];
+    view.render(list); view.render([...list]);
+    expect(drawn).toBe(1);
+    view.render([{ ...list[0], score: 0.6 }]);
+    expect(drawn).toBe(2);
+    view.renderMessage('Open a note'); view.render([{ ...list[0], score: 0.6 }]);
+    expect(drawn).toBe(4); // coming back from a message draws the list again
+  });
+
+  it('the Related notes panel says what to do when there is no index', async () => {
+    const s = await setup({ index: false }); const p = s.plugin;
+    const view: any = new RelatedNotesView({} as any, p.relatedNotesHost());
+    const texts: string[] = [];
+    view.contentEl = { empty: () => {}, addClass: () => {}, createEl: (_t: string, o: { text: string }) => texts.push(o.text) };
+    await view.recompute();
+    expect(texts).toEqual([`There is no index yet — run "${INDEX_COMMAND}".`]);
+    p.onunload();
+  });
+});
+
+describe('search window', () => {
+  const open = (search: (q: string) => Promise<any[]>, status = 'ready (2 chunks)') => {
+    const modal: any = new VaneSearchModal({ vault: { getAbstractFileByPath: () => new TFile(), cachedRead: async () => '' } } as any, { search } as any, () => status);
+    const shown: string[] = [];
+    modal.onNoSuggestion = () => shown.push(modal.emptyStateText);
+    return { modal, shown };
+  };
+
+  it('says it is searching instead of claiming there are no results', async () => {
+    const { modal, shown } = open(async () => []);
+    expect(modal.emptyStateText).toMatch(/type to search/i);
+    await modal.getSuggestions('coffee');
+    expect(shown).toEqual(['Searching…']);
+    expect(modal.emptyStateText).toBe('No results');
+    await modal.getSuggestions('');
+    expect(modal.emptyStateText).toMatch(/type to search/i);
+  });
+
+  it('keeps the current results on screen while the next query runs', async () => {
+    const { modal, shown } = open(async () => [{ path: 'a.md', breadcrumb: 'a', score: 1 }]);
+    await modal.getSuggestions('coffee');
+    await modal.getSuggestions('coffee b');
+    expect(shown).toEqual(['Searching…']);
+  });
+
+  it('gives the reason when the provider fails', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const s = await setup(); const p = s.plugin;
+    s.failNetwork('a');
+    const { modal } = open((q) => p.search.search(q));
+    await modal.getSuggestions('coffee');
+    expect(modal.emptyStateText).toBe('Search failed: cannot reach http://localhost:11434/v1 — check the address and that the server is running');
+    p.onunload();
+  });
+
+  it('Ctrl/Cmd+Enter opens the selected note in a new tab', () => {
+    const { modal } = open(async () => []);
+    const [[modifiers, key, handler]] = modal.scope.registered;
+    expect([modifiers, key]).toEqual([['Mod'], 'Enter']);
+    const chosen: unknown[] = [];
+    modal.selectActiveSuggestion = (evt: unknown) => chosen.push(evt);
+    const evt = { ctrlKey: true };
+    expect(handler(evt)).toBe(false); // handled: Obsidian must not act on it as well
+    expect(chosen).toEqual([evt]);
+    const opened: unknown[] = [];
+    modal.app = { vault: { getAbstractFileByPath: () => new TFile() }, workspace: { openLinkText: (...a: unknown[]) => opened.push(a) } };
+    modal.onChooseSuggestion({ path: 'a.md', breadcrumb: 'a', score: 1 }, evt);
+    expect(opened).toEqual([['a.md', '', true]]);
+  });
+
+  it('points to the index command when there is no index', async () => {
+    const { modal } = open(async () => [], `no index — run "${INDEX_COMMAND}"`);
+    await modal.getSuggestions('coffee');
+    expect(modal.emptyStateText).toBe(`No results — no index — run "${INDEX_COMMAND}"`);
   });
 });
 

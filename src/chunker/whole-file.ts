@@ -59,6 +59,11 @@ function chunkEnd(body: string, start: number, maxTokens: number, maxChars: numb
   return end;
 }
 
+/** Cuts a search query, such as a long selection, to what an embedding model reads. */
+export function clipQuery(text: string): string {
+  return text.slice(0, chunkEnd(text, 0, MAX_EMBED_TOKENS, MAX_EMBED_CHARS));
+}
+
 const FRONTMATTER = /^---\r?\n(?:[\s\S]*?\r?\n)??---\r?\n?/;
 
 function makeChunk(path: string, title: string, body: string, bodyOffset: number, index: number, start: number, end: number): { row: ChunkRow; embeddedText: string } {

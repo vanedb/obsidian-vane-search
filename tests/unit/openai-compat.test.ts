@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { OpenAICompatProvider, classifyEmbeddingFailure, type HttpPost } from '../../src/providers/openai-compat';
+import { requestUrlPost } from '../../src/providers/http';
 
 const dim = 3;
 // a fake server: returns unit-ish vectors derived from input length, in OpenAI shape
@@ -140,6 +141,28 @@ describe('OpenAICompatProvider', () => {
     const post: HttpPost = async () => { throw new Error('ECONNREFUSED'); };
     const p = new OpenAICompatProvider(cfg, post);
     await expect(p.embed(['a'], 'doc')).rejects.toMatchObject({ failure: { kind: 'network' } });
+  });
+
+  it('says what to do about a wrong dimension, a wrong address and a wrong model', async () => {
+    const message = async (reply: { status: number; json: unknown }) =>
+      (await new OpenAICompatProvider(cfg, async () => ({ headers: {}, ...reply })).embed(['x'], 'doc').catch((e) => e)).message;
+    expect(await message({ status: 200, json: { data: [{ embedding: [1, 2, 3, 4] }] } }))
+      .toBe('the model returns 4 dimensions but 3 is set — click "Test connection" in the settings, then index again');
+    for (const json of ['<html>hello</html>', null, { ok: true }]) {
+      expect(await message({ status: 200, json })).toMatch(/has no embeddings — check the base URL$/);
+    }
+    expect(await message({ status: 404, json: { error: { message: 'model "x" not found', type: 'not_found_error' } } }))
+      .toBe('the provider answered HTTP 404: model "x" not found — check the base URL and the model');
+    expect(await message({ status: 404, json: '404 page not found' }))
+      .toBe('the provider answered HTTP 404: 404 page not found — check the base URL and the model');
+    expect(await message({ status: 500, json: { error: 'out of memory' } })).toBe('the provider answered HTTP 500: out of memory');
+  });
+
+  it('reads a non-JSON reply as text: Obsidian throws from its json getter', async () => {
+    const post = requestUrlPost(async () => ({
+      status: 404, headers: {}, text: '404 page not found', get json(): unknown { throw new SyntaxError('Unexpected token'); },
+    }));
+    expect(await post('http://localhost/x', { headers: {}, body: '' })).toEqual({ status: 404, json: '404 page not found', headers: {} });
   });
 
   it('dimension() and maxBatch() reflect config', () => {

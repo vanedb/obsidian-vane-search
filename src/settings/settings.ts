@@ -60,8 +60,19 @@ export const DEFAULT_SETTINGS: VaneSettings = {
 export function isLocalHost(baseUrl: string): boolean {
   try {
     const h = new URL(baseUrl).hostname;
-    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0';
+    return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '0.0.0.0';
   } catch { return false; }
+}
+
+const PRIVATE_IPV4 = /^(10|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.[\d.]+$/;
+
+/** A server on this machine, the LAN or a private VPN is normally run without a key; any other host needs one. */
+export function needsApiKey(baseUrl: string): boolean {
+  if (isLocalHost(baseUrl)) return false;
+  try {
+    const h = new URL(baseUrl).hostname;
+    return !(PRIVATE_IPV4.test(h) || /\.(local|lan|internal|ts\.net)$/.test(h) || !h.includes('.'));
+  } catch { return true; }
 }
 
 export function providerIdFor(baseUrl: string): string {
