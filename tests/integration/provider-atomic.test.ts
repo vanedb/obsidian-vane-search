@@ -627,10 +627,59 @@ describe('keeping the index in step with the vault', () => {
     expect(seen).toEqual(['indexing 0/6', 'indexing 2/6', 'indexing 4/6']);
     const restarted = await s.create();
     const before = s.requests.length;
+    const read = vi.spyOn(s.source, 'read');
     await restarted.indexVault();
+    expect(read).toHaveBeenCalledTimes(2);
     expect(s.requests.slice(before).flatMap((r) => r.input)).toHaveLength(2); // four of six were already stored
     expect(restarted.status).toBe('ready (6 chunks)');
     restarted.onunload();
+  });
+
+  function failEmbeddingRequest(p: any, request: number) {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    p.vaneSettings.maxBatch = 1;
+    const post = p.post; let calls = 0;
+    p.post = async (url: string, init: any) => ++calls === request
+      ? { status: 401, headers: {}, json: {} } : post(url, init);
+  }
+
+  it('keeps completed files private and resumes after a provider error on the first index', async () => {
+    const s = await setup({ index: false }); const p = s.plugin;
+    s.source.set('last.md', 'zebra crossing');
+    failEmbeddingRequest(p, 3);
+    await p.indexVault();
+    expect(p.status).toContain('indexing failed');
+    expect(await generations.loadActiveGeneration(p.db)).toBeNull();
+    expect(await reqAsPromise(p.db.transaction('files').objectStore('files').count())).toBe(2);
+    p.onunload();
+
+    s.source.delete('bread.md');
+    const restarted = await s.create();
+    const read = vi.spyOn(s.source, 'read');
+    await restarted.indexVault();
+    expect(read.mock.calls).toEqual([['last.md']]);
+    expect(restarted.status).toBe('ready (2 chunks)');
+    expect(await top(restarted, 'coffee brewing')).toBe('coffee.md');
+    expect(await top(restarted, 'zebra crossing')).toBe('last.md');
+    restarted.onunload();
+  });
+
+  it.each(['force', 'provider change', 'missing vector'])('reindexes a saved file after %s', async (reason) => {
+    const s = await setup({ index: false }); const p = s.plugin;
+    failEmbeddingRequest(p, 2);
+    await p.indexVault();
+    expect(await reqAsPromise(p.db.transaction('files').objectStore('files').count())).toBe(1);
+
+    if (reason === 'provider change') chooseB(p);
+    if (reason === 'missing vector') {
+      await reqAsPromise(p.db.transaction('vectors', 'readwrite').objectStore('vectors').clear());
+    }
+    const read = vi.spyOn(s.source, 'read');
+    await p.indexVault(reason === 'force');
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(p.status).toBe('ready (2 chunks)');
+    expect(await top(p, 'coffee brewing')).toBe('coffee.md');
+    p.onunload();
   });
 
   it('notes indexed before a failure part-way are searchable', async () => {

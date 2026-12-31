@@ -531,6 +531,10 @@ export default class VaneSearchPlugin extends Plugin {
       try {
         // The first progress report waits for a whole batch of notes, which takes minutes on a slow model.
         this.setStatus(`indexing 0/${this.app.vault.getMarkdownFiles().length}`);
+        const generation = (this.gen?.generation ?? 0) + 1;
+        const partial = !this.gen && !force ? await reqAsPromise<GenerationRecord | undefined>(
+          this.db!.transaction('generations').objectStore('generations').get(generation)) : undefined;
+        if (this.unloaded) return;
         if (revision !== this.credentialRevision) throw new Error('API key cleared before rebuild');
         const fp = embeddingFingerprint(this.providerFor(config, null), CHUNKER_VERSION);
         if (embeddingFingerprint(this.makeProvider(), CHUNKER_VERSION) !== fp) {
@@ -546,17 +550,29 @@ export default class VaneSearchPlugin extends Plugin {
         const provider = this.providerFor(config, key);
         let res: { indexed: number; skipped: number };
         if (!this.gen || this.gen.embeddingFingerprint !== fp || force) {
-          const gen = newGeneration((this.gen?.generation ?? 0) + 1,
+          const resume = partial?.state === 'building' && partial.embeddingFingerprint === fp &&
+            partial.graphFingerprint === GRAPH_FINGERPRINT;
+          const gen = resume ? partial : newGeneration(generation,
             { embeddingFingerprint: fp, graphFingerprint: GRAPH_FINGERPRINT, dim: provider.dimension() });
           const candidate = this.createWorkerClient();
           try {
             this.rememberProvider(gen, config, key);
             this.candidateSecretId = gen.secretId;
             this.candidateFingerprint = fp;
-            // An interrupted attempt at this generation number is disposable, never active.
-            await discardGeneration(this.db!, gen.generation);
+            if (!resume) await discardGeneration(this.db!, gen.generation);
             await saveGeneration(this.db!, gen);
-            await candidate.client.init(gen.dim, capacityFor(this.app.vault.getMarkdownFiles().length));
+            const files = this.app.vault.getMarkdownFiles();
+            await candidate.client.init(gen.dim, capacityFor(files.length));
+            if (resume) {
+              // The file skip check assumes unchanged notes are already in this worker.
+              const db = this.db!;
+              await reconcileDeletions({ db, gen, presentPaths: new Set(files.map((f) => f.path)) });
+              const { missing } = await loadGenerationIntoIndex({ db, gen, client: candidate.client });
+              if (missing.length) {
+                const paths = new Set(missing.map((occ) => occ.slice(0, occ.lastIndexOf('#'))));
+                await removePaths({ db, gen, paths });
+              }
+            }
             res = await runFullIndex({
               db: this.db!, source: this.fileSource(), provider, client: candidate.client, gen,
               onProgress: (done, total) => this.setStatus(`indexing ${done}/${total}`),
@@ -589,8 +605,11 @@ export default class VaneSearchPlugin extends Plugin {
             this.candidateSecretId = undefined;
             this.candidateFingerprint = undefined;
             this.releaseSecret(gen.secretId);
-            if (!this.unloaded) await discardGeneration(this.db!, gen.generation)
-              .catch((cleanupError) => console.warn('vane-search: candidate cleanup failed', cleanupError));
+            const keepProgress = !this.gen && e instanceof EmbeddingError;
+            if (!this.unloaded && !keepProgress) {
+              await discardGeneration(this.db!, gen.generation)
+                .catch((cleanupError) => console.warn('vane-search: candidate cleanup failed', cleanupError));
+            }
             throw e;
           }
         } else {
