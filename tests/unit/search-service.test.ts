@@ -171,6 +171,8 @@ describe('SearchService', () => {
       getGen: () => gen,
       getProviderFingerprint: () => 'DIFFERENT',
     });
-    await expect(svc.search('anything')).rejects.toBeInstanceOf(ProviderMismatchError);
+    const search = svc.search('anything');
+    await expect(search).rejects.toBeInstanceOf(ProviderMismatchError);
+    await expect(search).rejects.toThrow('different provider');
   });
 });

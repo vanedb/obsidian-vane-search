@@ -15,7 +15,7 @@ import { CHUNKER_VERSION, type ChunkRow } from './chunker/whole-file';
 import { runFullIndex, type FileSource } from './indexer/full-index';
 import { loadGenerationIntoIndex } from './indexer/load-generation';
 import { reconcileDeletions, removePaths } from './indexer/reconcile';
-import { SearchService, type ChunkMeta } from './search/search-service';
+import { SearchService, staleIndexMessage, type ChunkMeta } from './search/search-service';
 import { VaneSearchModal } from './ui/search-modal';
 import { RelatedNotesView, RELATED_VIEW_TYPE, type RelatedNotesHost } from './ui/related-notes-view';
 import { INDEX_COMMAND, REBUILD_COMMAND } from './command-names';
@@ -453,8 +453,7 @@ export default class VaneSearchPlugin extends Plugin {
     const fp = embeddingFingerprint(this.provider, CHUNKER_VERSION);
     const stale = !!this.gen && this.gen.embeddingFingerprint !== fp;
     if (stale) {
-      // Provider/identity changed since last index — surface a rebuild hint (the full rebuild/keep-read-only modal is deferred to a later phase).
-      new Notice(`Vane Search: the index was built with a different provider or an older version — run "${INDEX_COMMAND}" to rebuild it.`);
+      new Notice(staleIndexMessage(this.gen!.embeddingFingerprint, fp));
     }
 
     this.search = new SearchService({
@@ -496,6 +495,24 @@ export default class VaneSearchPlugin extends Plugin {
     this.registerVaultSync();
     this.refreshRelated();
     void this.enqueue(() => this.catchUp());
+    await this.resumeFirstIndex();
+  }
+
+  /** The first index as a quit or a provider failure left it, if the current settings can go on with it. */
+  private async unfinishedFirstIndex(fp: string): Promise<GenerationRecord | undefined> {
+    if (this.gen) return undefined;
+    const gen = await reqAsPromise<GenerationRecord | undefined>(
+      this.db!.transaction('generations').objectStore('generations').get(1));
+    return gen?.state === 'building' && gen.embeddingFingerprint === fp && gen.graphFingerprint === GRAPH_FINGERPRINT
+      ? gen : undefined;
+  }
+
+  /** Goes on with an unfinished first index at startup, unless that would have to ask the user something. */
+  private async resumeFirstIndex() {
+    const { baseUrl, consentedHosts } = this.vaneSettings;
+    if ((needsApiKey(baseUrl) && !this.secret()) || needsConsent(baseUrl, consentedHosts)) return;
+    const unfinished = await this.unfinishedFirstIndex(embeddingFingerprint(this.makeProvider(), CHUNKER_VERSION));
+    if (unfinished && !this.unloaded) void this.indexVault();
   }
 
   private async indexVault(force = false) {
@@ -531,8 +548,10 @@ export default class VaneSearchPlugin extends Plugin {
       try {
         // The first progress report waits for a whole batch of notes, which takes minutes on a slow model.
         this.setStatus(`indexing 0/${this.app.vault.getMarkdownFiles().length}`);
-        if (revision !== this.credentialRevision) throw new Error('API key cleared before rebuild');
         const fp = embeddingFingerprint(this.providerFor(config, null), CHUNKER_VERSION);
+        const unfinished = force ? undefined : await this.unfinishedFirstIndex(fp);
+        if (this.unloaded) return;
+        if (revision !== this.credentialRevision) throw new Error('API key cleared before rebuild');
         if (embeddingFingerprint(this.makeProvider(), CHUNKER_VERSION) !== fp) {
           throw new Error('Provider settings changed before rebuild; retry with the selected provider');
         }
@@ -546,17 +565,27 @@ export default class VaneSearchPlugin extends Plugin {
         const provider = this.providerFor(config, key);
         let res: { indexed: number; skipped: number };
         if (!this.gen || this.gen.embeddingFingerprint !== fp || force) {
-          const gen = newGeneration((this.gen?.generation ?? 0) + 1,
+          const gen = unfinished ?? newGeneration((this.gen?.generation ?? 0) + 1,
             { embeddingFingerprint: fp, graphFingerprint: GRAPH_FINGERPRINT, dim: provider.dimension() });
           const candidate = this.createWorkerClient();
           try {
             this.rememberProvider(gen, config, key);
             this.candidateSecretId = gen.secretId;
             this.candidateFingerprint = fp;
-            // An interrupted attempt at this generation number is disposable, never active.
-            await discardGeneration(this.db!, gen.generation);
+            if (!unfinished) await discardGeneration(this.db!, gen.generation);
             await saveGeneration(this.db!, gen);
-            await candidate.client.init(gen.dim, capacityFor(this.app.vault.getMarkdownFiles().length));
+            const files = this.app.vault.getMarkdownFiles();
+            await candidate.client.init(gen.dim, capacityFor(files.length));
+            if (unfinished) {
+              // runFullIndex skips unchanged files, so this worker needs their vectors first.
+              const db = this.db!;
+              await reconcileDeletions({ db, gen, presentPaths: new Set(files.map((f) => f.path)) });
+              const { missing } = await loadGenerationIntoIndex({ db, gen, client: candidate.client });
+              if (missing.length) {
+                const paths = new Set(missing.map((occ) => occ.slice(0, occ.lastIndexOf('#'))));
+                await removePaths({ db, gen, paths });
+              }
+            }
             res = await runFullIndex({
               db: this.db!, source: this.fileSource(), provider, client: candidate.client, gen,
               onProgress: (done, total) => this.setStatus(`indexing ${done}/${total}`),
@@ -589,8 +618,12 @@ export default class VaneSearchPlugin extends Plugin {
             this.candidateSecretId = undefined;
             this.candidateFingerprint = undefined;
             this.releaseSecret(gen.secretId);
-            if (!this.unloaded) await discardGeneration(this.db!, gen.generation)
-              .catch((cleanupError) => console.warn('vane-search: candidate cleanup failed', cleanupError));
+            // A first index goes on from here next time. A failed replacement is dropped: the old index stays in use.
+            const keepProgress = !this.gen && e instanceof EmbeddingError;
+            if (!this.unloaded && !keepProgress) {
+              await discardGeneration(this.db!, gen.generation)
+                .catch((cleanupError) => console.warn('vane-search: candidate cleanup failed', cleanupError));
+            }
             throw e;
           }
         } else {

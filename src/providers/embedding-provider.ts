@@ -13,6 +13,12 @@ export function embeddingFingerprint(p: EmbeddingProvider, chunkerVersion: numbe
   return `${p.id}:${p.model}:${p.dimension()}:c${chunkerVersion}`;
 }
 
+/** True when two fingerprints name the same provider, model and dimension, so only the plugin's chunking differs. */
+export function sameProvider(a: string, b: string): boolean {
+  const provider = (fp: string) => fp.replace(/:c\d+$/, '');
+  return provider(a) === provider(b);
+}
+
 export function l2Normalize(v: Float32Array): Float32Array {
   let sq = 0;
   for (let i = 0; i < v.length; i++) {
