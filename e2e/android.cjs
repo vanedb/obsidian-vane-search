@@ -130,14 +130,18 @@ const setProvider = async (preset, url, key) => {
   if (done.includes(false)) throw new Error('a settings row is missing');
   await U.sleep(500);
 };
-const notices = () =>
-  page.evaluate(() =>
-    [...new Set([document, activeDocument])].flatMap((d) => [...d.querySelectorAll('.notice')].map((n) => n.innerText)),
-  );
+/** Clicks "Test connection" and returns the message. Phones hand notices to Android and drop them from the page, so record them. */
 const testConnection = async () => {
-  await page.evaluate(() => [document, activeDocument].forEach((d) => d.querySelectorAll('.notice').forEach((n) => n.remove())));
+  await page.evaluate(() => {
+    window.seenNotices = [];
+    const isNotice = (n) => n.classList?.contains('notice') || n.classList?.contains('notice-container');
+    const record = (changes) =>
+      changes.forEach((c) => c.addedNodes.forEach((n) => isNotice(n) && window.seenNotices.push(n.textContent)));
+    for (const d of new Set([document, activeDocument]))
+      new MutationObserver(record).observe(d.body, { childList: true, subtree: true });
+  });
   await field('Test connection', null);
-  return (await U.until(async () => (await notices())[0], 30000))?.r;
+  return (await U.until(() => page.evaluate(() => window.seenNotices.find(Boolean)), 30000))?.r;
 };
 const search = async (q) => {
   await command('open-search');
@@ -309,11 +313,13 @@ const part = async (name, fn) => {
     await start();
     await page.waitForSelector('.workspace', { timeout: 60000 });
     const s = await waitStatus(/ready \(|failed/);
+    const sent = g.n; // Before the search below, which sends one more.
+
     const r = await find('word250 alpha250 beta250');
     U.check(
       'app killed during the first index: goes on by itself',
-      /ready \(400/.test(s) && g.n > 0 && g.n <= 272 && /note 250$/.test(U.top(r)),
-      `${at} → ${s}, sent ${g.n} of 400`,
+      /ready \(400/.test(s) && sent > 0 && sent <= 272 && /note 250$/.test(U.top(r)),
+      `${at} → ${s}, sent ${sent} of 400`,
     );
   });
   const e = errors.filter((x) => /vane/i.test(x));
