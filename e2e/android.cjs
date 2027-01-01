@@ -35,7 +35,7 @@ const start = async () => {
   const view = await device.webView({ pkg: PKG }, { timeout: 60000 });
   page = await view.page();
   page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
-  page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
+  page.on('pageerror', (e) => errors.push('pageerror: ' + (e.stack || e.message)));
 };
 const openVault = async (name) => {
   await page.evaluate((p) => {
@@ -94,31 +94,50 @@ const touch = async (locator) => {
   console.log('      touch', JSON.stringify(at), 'screen height', height);
   adb('shell', 'input', 'tap', String(Math.round(at.x)), String(Math.round(at.y)));
 };
-const row = (name) =>
-  page
-    .locator('.setting-item')
-    .filter({ has: page.locator('.setting-item-name', { hasText: new RegExp('^' + name) }) })
-    .first();
+// On phones Obsidian shows settings in a native sheet with its own document, reachable through app.setting.
+const field = (name, value) =>
+  page.evaluate(
+    ([name, value]) => {
+      const rows = [...app.setting.modalEl.querySelectorAll('.setting-item')];
+      const row = rows.find((r) => r.querySelector('.setting-item-name')?.textContent.startsWith(name));
+      if (!row) return false;
+      if (value === undefined) return true;
+      if (value === null) {
+        row.querySelector('button').click();
+        return true;
+      }
+      const el = row.querySelector('select, input');
+      el.value = value;
+      el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+      return true;
+    },
+    [name, value],
+  );
 const settings = async () => {
   await page.evaluate(() => {
     app.setting.open();
     app.setting.openTabById('vane-search');
   });
-  await row('Provider').waitFor({ timeout: 10000 });
+  if (!(await U.until(() => field('Provider'), 10000))) throw new Error('the settings page did not open');
+  await U.sleep(800);
 };
 const setProvider = async (preset, url, key) => {
   await settings();
-  await row('Provider').locator('select').first().selectOption(preset);
-  await U.sleep(400);
-  if (url) await row('Base URL').locator('input').fill(url);
-  if (key) await row('API key').locator('input').fill(key);
-  await U.sleep(400);
+  const done = [await field('Provider', preset)];
+  await U.sleep(500);
+  if (url) done.push(await field('Base URL', url));
+  if (key) done.push(await field('API key', key));
+  if (done.includes(false)) throw new Error('a settings row is missing');
+  await U.sleep(500);
 };
-const clearNotices = () => page.evaluate(() => document.querySelectorAll('.notice').forEach((n) => n.remove()));
+const notices = () =>
+  page.evaluate(() =>
+    [...new Set([document, activeDocument])].flatMap((d) => [...d.querySelectorAll('.notice')].map((n) => n.innerText)),
+  );
 const testConnection = async () => {
-  await clearNotices();
-  await click(row('Test connection').locator('button'));
-  return (await U.until(async () => (await U.notices(page))[0], 30000))?.r;
+  await page.evaluate(() => [document, activeDocument].forEach((d) => d.querySelectorAll('.notice').forEach((n) => n.remove())));
+  await field('Test connection', null);
+  return (await U.until(async () => (await notices())[0], 30000))?.r;
 };
 const search = async (q) => {
   await command('open-search');
@@ -297,7 +316,9 @@ const part = async (name, fn) => {
       `${at} → ${s}, sent ${g.n} of 400`,
     );
   });
-  const e = errors.filter((x) => /vane|pageerror/i.test(x));
+  const e = errors.filter((x) => /vane/i.test(x));
+  const other = [...new Set(errors.filter((x) => !/vane/i.test(x)).map((x) => x.replace(/\s+/g, ' ').slice(0, 220)))];
+  console.log('      errors from Obsidian itself:', other.slice(0, 5).join(' || ') || 'none');
   U.check('no plugin errors in the console', !e.length, e.slice(0, 3).join(' || '));
   await device.close();
   U.finish();

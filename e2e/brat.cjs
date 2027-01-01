@@ -40,6 +40,15 @@ const enableBrat = async (p) => {
   await U.closeAll(p);
   await U.closeAll(p);
 };
+// BRAT asks GitHub without signing in, which GitHub limits per address. Shared CI machines can run out.
+const limit = async (when) => {
+  const r = await fetch('https://api.github.com/rate_limit').then(
+    (r) => r.json(),
+    () => null,
+  );
+  const c = r?.resources?.core;
+  console.log(`      GitHub requests left for this address ${when}: ${c ? `${c.remaining} of ${c.limit}` : 'unknown'}`);
+};
 const indexAndSearch = async (p) => {
   await U.command(p, 'Vane Search: Index new and changed notes');
   await U.waitStatus(p, /ready \(6|failed/, 60000);
@@ -47,6 +56,7 @@ const indexAndSearch = async (p) => {
 };
 
 (async () => {
+  await limit('at the start');
   for (const how of ['the "update all" command', 'itself at startup']) {
     const startup = how.startsWith('itself');
     const v = U.makeVault('brat-' + (startup ? 'startup' : 'all'), U.fixtures(), process.env.OLD_PLUGIN);
@@ -81,6 +91,18 @@ const indexAndSearch = async (p) => {
     const w = await U.until(async () => installed(v).version === WANT, 120000);
     await U.sleep(3000);
     const now = installed(v);
+    await limit('after the update');
+    if (!w)
+      console.log(
+        '      notices:',
+        (await U.notices(p)).join(' || ').replace(/\s+/g, ' ').slice(0, 600),
+        '| console:',
+        a.logs
+          .filter((x) => /brat|github|rate/i.test(x))
+          .slice(-4)
+          .join(' || ')
+          .slice(0, 800),
+      );
     U.check(
       `BRAT updates by ${how}`,
       w && old.version !== WANT && now.sha === expected,
