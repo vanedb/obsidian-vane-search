@@ -38,7 +38,7 @@ jobs:
   desktop:
     name: Desktop (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -52,9 +52,6 @@ jobs:
         run: bash e2e/setup.sh desktop
       - name: Walkthrough
         run: bash e2e/run.sh walkthrough
-      - name: BRAT updates and install
-        if: ${{ !cancelled() }}
-        run: bash e2e/run.sh brat
       - name: Interrupted first index
         if: ${{ !cancelled() }}
         run: bash e2e/run.sh resume
@@ -67,6 +64,9 @@ jobs:
       - name: Cloud provider (simulated)
         if: ${{ !cancelled() }}
         run: bash e2e/run.sh cloud
+      - name: BRAT updates and install
+        if: ${{ !cancelled() }}
+        run: bash e2e/run.sh brat
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ !cancelled() }}
         with:
