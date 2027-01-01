@@ -49,7 +49,7 @@ const openVault = async (name) => {
 const trust = async () => {
   const b = page.locator('.modal button', { hasText: /Trust author/i });
   await b.waitFor({ timeout: 20000 });
-  await b.click();
+  await click(b);
   await U.until(() => page.evaluate(() => !!app.plugins.plugins['vane-search']), 15000);
 };
 // Phones have no status bar, so read the text the plugin would put there.
@@ -69,6 +69,22 @@ const closeAll = async () => {
     await page.keyboard.press('Escape');
     await U.sleep(300);
   }
+};
+// Playwright gets click positions wrong in this WebView, so settings are clicked in the page...
+const click = (locator) => locator.first().evaluate((el) => el.click());
+// ...and the places where a finger matters get a real touch from Android.
+const touch = async (locator) => {
+  const at = await locator.first().evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return {
+      x: (r.x + r.width / 2) * devicePixelRatio,
+      y: (r.y + Math.min(r.height / 2, 60)) * devicePixelRatio,
+      h: innerHeight * devicePixelRatio,
+    };
+  });
+  const [, height] = adb('shell', 'wm', 'size').match(/x(\d+)/);
+  console.log('      touch', JSON.stringify(at), 'screen height', height);
+  adb('shell', 'input', 'tap', String(Math.round(at.x)), String(Math.round(at.y)));
 };
 const row = (name) =>
   page
@@ -93,7 +109,7 @@ const setProvider = async (preset, url, key) => {
 const clearNotices = () => page.evaluate(() => document.querySelectorAll('.notice').forEach((n) => n.remove()));
 const testConnection = async () => {
   await clearNotices();
-  await row('Test connection').locator('button').click();
+  await click(row('Test connection').locator('button'));
   return (await U.until(async () => (await U.notices(page))[0], 30000))?.r;
 };
 const search = async (q) => {
@@ -162,14 +178,14 @@ const find = async (q) => {
     /^Weekend garden/.test(U.top(first)) && first.length === 6,
     first.map((x) => x.split(' | ')[1]).join(', '),
   );
-  await page.locator('.prompt-results .suggestion-item').first().click();
+  await touch(page.locator('.prompt-results .suggestion-item'));
   await U.sleep(1000);
   const open = await page.evaluate(() => app.workspace.getActiveFile()?.path);
   U.check('tapping a result opens the note', open === 'Weekend garden.md', open);
 
   await page.evaluate(() => app.workspace.openLinkText('Piano practice.md', '', false, { state: { mode: 'source' } }));
   await U.sleep(1500);
-  await page.locator('.cm-content').first().click();
+  await touch(page.locator('.cm-content'));
   await U.sleep(800);
   await page.keyboard.press('Control+End');
   adb('shell', 'input', 'text', '%sThe%ssubmarine%svolcano%snear%sIceland%serupted%sunder%sthe%sice%ssheet.');
@@ -202,7 +218,7 @@ const find = async (q) => {
     () => false,
   );
   shot('consent');
-  if (asked) await consent.click();
+  if (asked) await click(consent);
   await U.sleep(400);
   s = await waitStatus(/ready \(6|failed/);
   r = await find(Q);

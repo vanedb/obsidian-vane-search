@@ -50,6 +50,12 @@ const indexAndSearch = async (p) => {
   for (const how of ['the "update all" command', 'itself at startup']) {
     const startup = how.startsWith('itself');
     const v = U.makeVault('brat-' + (startup ? 'startup' : 'all'), U.fixtures(), process.env.OLD_PLUGIN);
+    // BRAT writes the tag name into the manifest of every version it installs, and compares that when it updates.
+    const manifest = path.join(v.vault, '.obsidian/plugins/vane-search/manifest.json');
+    fs.writeFileSync(
+      manifest,
+      JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, 'utf8')), version: process.env.PREVIOUS }),
+    );
     addBrat(v, {
       pluginList: [REPO],
       pluginSubListFrozenVersion: [{ repo: REPO, version: 'latest' }],
