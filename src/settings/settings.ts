@@ -64,6 +64,8 @@ export function isLocalHost(baseUrl: string): boolean {
   } catch { return false; }
 }
 
+// Unique-local (fc00::/7, which Tailscale uses too) and link-local (fe80::/10).
+const PRIVATE_IPV6 = /^\[(f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/;
 const PRIVATE_IPV4 = /^(10|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.[\d.]+$/;
 
 /** A server on this machine, the LAN or a private VPN is normally run without a key; any other host needs one. */
@@ -71,6 +73,7 @@ export function needsApiKey(baseUrl: string): boolean {
   if (isLocalHost(baseUrl)) return false;
   try {
     const h = new URL(baseUrl).hostname;
+    if (h.startsWith('[')) return !PRIVATE_IPV6.test(h);
     return !(PRIVATE_IPV4.test(h) || /\.(local|lan|internal|ts\.net)$/.test(h) || !h.includes('.'));
   } catch { return true; }
 }

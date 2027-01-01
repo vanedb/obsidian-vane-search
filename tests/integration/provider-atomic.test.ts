@@ -8,6 +8,7 @@ import { MemoryVaneIndex } from '../../src/index/memory-vane-index';
 import { FakeEmbeddingProvider } from '../../src/providers/fake';
 import { DEFAULT_SETTINGS } from '../../src/settings/settings';
 import { INDEX_COMMAND, REBUILD_COMMAND } from '../../src/command-names';
+import { ConsentModal } from '../../src/ui/consent-modal';
 import { VaneSearchModal } from '../../src/ui/search-modal';
 import { RelatedNotesView } from '../../src/ui/related-notes-view';
 import * as generations from '../../src/storage/generation-store';
@@ -506,8 +507,9 @@ describe('what the plugin tells the user', () => {
     const p = await s.create();
     expect(notices).toHaveLength(1);
     expect(named(notices[0])).toEqual([INDEX_COMMAND]);
+    expect(notices[0]).not.toContain('provider'); // nobody changed it
     const error = await p.search.search('coffee').catch((e: Error) => e);
-    expect(named(error.message)).toEqual([INDEX_COMMAND]);
+    expect(error.message).toBe(notices[0]);
     await p.indexVault();
     expect((await p.search.search('coffee brewing'))[0].path).toBe('coffee.md');
     p.onunload();
@@ -625,10 +627,10 @@ describe('keeping the index in step with the vault', () => {
     };
     await p.indexVault();
     expect(seen).toEqual(['indexing 0/6', 'indexing 2/6', 'indexing 4/6']);
-    const restarted = await s.create();
     const before = s.requests.length;
     const read = vi.spyOn(s.source, 'read');
-    await restarted.indexVault();
+    const restarted = await s.create(); // no command: it goes on by itself
+    await vi.waitFor(() => expect(restarted.status).toMatch(/^ready/));
     expect(read).toHaveBeenCalledTimes(2);
     expect(s.requests.slice(before).flatMap((r) => r.input)).toHaveLength(2); // four of six were already stored
     expect(restarted.status).toBe('ready (6 chunks)');
@@ -654,9 +656,9 @@ describe('keeping the index in step with the vault', () => {
     p.onunload();
 
     s.source.delete('bread.md');
-    const restarted = await s.create();
     const read = vi.spyOn(s.source, 'read');
-    await restarted.indexVault();
+    const restarted = await s.create();
+    await vi.waitFor(() => expect(restarted.status).toMatch(/^ready/));
     expect(read.mock.calls).toEqual([['last.md']]);
     expect(restarted.status).toBe('ready (2 chunks)');
     expect(await top(restarted, 'coffee brewing')).toBe('coffee.md');
@@ -680,6 +682,57 @@ describe('keeping the index in step with the vault', () => {
     expect(p.status).toBe('ready (2 chunks)');
     expect(await top(p, 'coffee brewing')).toBe('coffee.md');
     p.onunload();
+  });
+
+  it('the index command goes on after a provider error without a restart', async () => {
+    const s = await setup({ index: false }); const p = s.plugin;
+    failEmbeddingRequest(p, 2);
+    await p.indexVault();
+    const read = vi.spyOn(s.source, 'read');
+    await p.indexVault();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(p.status).toBe('ready (2 chunks)');
+    p.onunload();
+  });
+
+  const remote = { ...configs.a, providerId: 'custom', baseUrl: 'https://api.example.com/v1', consentedHosts: ['api.example.com'] };
+  it.each([
+    ['the key is gone', remote, 'needs API key'],
+    ['consent is missing', { ...remote, consentedHosts: [] }, 'no index'],
+    ['another model is selected', { ...remote, model: 'b', dimension: 32 }, 'no index'],
+  ])('a start leaves an unfinished first index alone when %s', async (name, settings, status) => {
+    const s = await setup({ index: false, settings: remote }); const p = s.plugin;
+    failEmbeddingRequest(p, 2);
+    await p.indexVault();
+    expect(await reqAsPromise(p.db.transaction('files').objectStore('files').count())).toBe(1);
+    p.onunload(); notices.length = 0;
+    if (name === 'the key is gone') s.secrets.clear();
+    const dialog = vi.fn();
+    Object.assign(ConsentModal.prototype, { open: dialog });
+    const before = s.requests.length;
+    const restarted = await s.create(settings as typeof configs.a);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(s.requests).toHaveLength(before);
+    expect(restarted.status).toContain(status);
+    expect(notices).toEqual([]);
+    expect(dialog).not.toHaveBeenCalled();
+    restarted.onunload();
+  });
+
+  it('a start with the provider still down says so once and keeps the finished notes', async () => {
+    const s = await setup({ index: false }); const p = s.plugin;
+    failEmbeddingRequest(p, 2);
+    await p.indexVault(); p.onunload(); notices.length = 0;
+    s.failNetwork('a');
+    const restarted = await s.create();
+    await vi.waitFor(() => expect(restarted.status).toContain('indexing failed'));
+    expect(notices).toHaveLength(1);
+    s.failNetwork(null);
+    const read = vi.spyOn(s.source, 'read');
+    await restarted.indexVault();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(restarted.status).toBe('ready (2 chunks)');
+    restarted.onunload();
   });
 
   it('notes indexed before a failure part-way are searchable', async () => {

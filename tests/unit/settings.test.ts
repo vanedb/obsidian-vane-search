@@ -37,10 +37,10 @@ describe('settings', () => {
   });
 
   it('needsApiKey exempts this machine, the LAN and a private VPN, and nothing else', () => {
-    for (const h of ['localhost', '[::1]', '10.0.0.5', '192.168.1.20', '172.16.0.1', '172.31.9.9', '100.64.0.1', '100.127.1.1', 'desktop', 'desktop.local', 'mac.tail1234.ts.net']) {
+    for (const h of ['localhost', '[::1]', '10.0.0.5', '192.168.1.20', '172.16.0.1', '172.31.9.9', '100.64.0.1', '100.127.1.1', 'desktop', 'desktop.local', 'mac.tail1234.ts.net', '[fd7a:115c:a1e0::1]', '[fc00::1]', '[fe80::1]']) {
       expect(needsApiKey(`http://${h}:11434/v1`), h).toBe(false);
     }
-    for (const h of ['api.openai.com', '10.example.com', '172.32.0.1', '100.63.0.1', '100.128.0.1', '192.169.0.1', '8.8.8.8', 'ts.net.example.com']) {
+    for (const h of ['api.openai.com', '10.example.com', '172.32.0.1', '100.63.0.1', '100.128.0.1', '192.169.0.1', '8.8.8.8', 'ts.net.example.com', '[2001:4860:4860::8888]', '[fd::1]', '[::ffff:8.8.8.8]', '[fec0::1]']) {
       expect(needsApiKey(`https://${h}/v1`), h).toBe(true);
     }
   });

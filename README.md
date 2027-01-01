@@ -72,7 +72,9 @@ full result list, and what was not tested.
 
 After the first index, Vane Search keeps itself up to date: edits, new notes
 and deletions are picked up within seconds, and changes made while Obsidian was
-closed at the next start. An interrupted first index continues where it stopped.
+closed at the next start. A first index that was interrupted, or stopped because
+the provider failed, continues at the next start; **Index new and changed notes**
+continues it right away.
 
 With the local Ollama preset, note text is sent only to the service on your
 machine. A connection failure usually means Ollama is stopped, the model has
@@ -105,8 +107,9 @@ git tag -a 0.2.0 -m "Vane Search 0.2.0" <reviewed-merged-commit>
 git push origin refs/tags/0.2.0
 ```
 
-For a release candidate, tag the merged commit `0.2.0-rc1` and leave the version
-files at `0.2.0`; the workflow publishes it as a prerelease.
+For a release candidate, tag the merged commit `0.2.0-rc2` (then `-rc3`, and so
+on) and leave the version files at `0.2.0`; the workflow publishes it as a
+prerelease.
 
 Pushing a tag publishes a release. A local build or staging artifact is
 not the official demo release.

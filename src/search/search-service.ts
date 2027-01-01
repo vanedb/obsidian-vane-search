@@ -1,6 +1,6 @@
 import { clipQuery } from '../chunker/whole-file';
 import { INDEX_COMMAND } from '../command-names';
-import type { EmbeddingProvider } from '../providers/embedding-provider';
+import { sameProvider, type EmbeddingProvider } from '../providers/embedding-provider';
 import type { IndexClient } from '../index/index-client';
 import type { GenerationRecord } from '../storage/generation-store';
 
@@ -15,6 +15,13 @@ export interface SearchSnapshot {
   resolve: (occurrenceId: string) => ChunkMeta | undefined;
   fingerprint?: string | null;
   release?: () => void;
+}
+
+/** Why an index cannot be searched, and what to do about it. */
+export function staleIndexMessage(indexed: string, current: string): string {
+  return sameProvider(indexed, current)
+    ? `Vane Search was updated and has to index your notes again. Run "${INDEX_COMMAND}".`
+    : `This index was built with a different provider or an older version of Vane Search. Run "${INDEX_COMMAND}" to rebuild it.`;
 }
 
 const FIRST_K = 64;
@@ -56,9 +63,7 @@ export class SearchService {
       const { gen, provider, fingerprint } = snapshot;
       if (!gen) return [];
       if (fingerprint != null && fingerprint !== gen.embeddingFingerprint) {
-        throw new ProviderMismatchError(
-          `This index was built with a different provider or an older version of Vane Search. Run "${INDEX_COMMAND}" to rebuild it.`
-        );
+        throw new ProviderMismatchError(staleIndexMessage(gen.embeddingFingerprint, fingerprint));
       }
       const [qv] = await provider.embed([clipQuery(query)], 'query');
       return await this.groupHits(qv, limit, gen, snapshot);
