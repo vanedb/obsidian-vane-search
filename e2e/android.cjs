@@ -46,15 +46,17 @@ const openVault = async (name) => {
   await U.sleep(2500);
   await page.waitForSelector('.workspace', { timeout: 60000 });
 };
+// Phones have no status bar, so read the text the plugin would put there.
+const status = () =>
+  page.evaluate(() => window.app?.plugins?.plugins?.['vane-search']?.statusEl?.textContent ?? null).catch(() => null);
 const trust = async () => {
   const b = page.locator('.modal button', { hasText: /Trust author/i });
   await b.waitFor({ timeout: 20000 });
   await click(b);
-  await U.until(() => page.evaluate(() => !!app.plugins.plugins['vane-search']), 15000);
+  // Obsidian lists a plugin before its startup code has finished, so wait for the plugin's own status.
+  const w = await U.until(status, 30000);
+  console.log('      plugin started after', w?.s);
 };
-// Phones have no status bar, so read the text the plugin would put there.
-const status = () =>
-  page.evaluate(() => window.app?.plugins?.plugins?.['vane-search']?.statusEl?.textContent ?? null).catch(() => null);
 const waitStatus = async (re, ms = 60000) => {
   const w = await U.until(async () => {
     const s = await status();
@@ -262,7 +264,12 @@ const find = async (q) => {
   U.check('no plugin errors in the console', !e.length, e.slice(0, 3).join(' || '));
   await device.close();
   U.finish();
-})().catch((e) => {
+})().catch(async (e) => {
+  const text = await Promise.race([
+    page?.evaluate(() => document.body.innerText.replace(/\s+/g, ' ').slice(0, 700)).catch(String),
+    U.sleep(4000),
+  ]);
+  console.log('on screen:', text, '\nconsole errors:', errors.slice(-8).join(' || ').slice(0, 1500));
   try {
     shot('crash');
   } catch {}
