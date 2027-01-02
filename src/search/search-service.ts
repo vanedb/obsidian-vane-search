@@ -5,7 +5,13 @@ import type { IndexClient } from '../index/index-client';
 import type { GenerationRecord } from '../storage/generation-store';
 
 export interface ChunkMeta { path: string; breadcrumb: string }
-export interface NoteResult { path: string; breadcrumb: string; score: number }
+export interface NoteResult {
+  path: string;
+  breadcrumb: string;
+  score: number;
+  /** A note without text, listed below the notes with text even if its score is higher. */
+  ranksLast?: true;
+}
 
 /** One lease pins provider, graph, mapping and metadata through all async query work. */
 export interface SearchSnapshot {
@@ -27,6 +33,9 @@ export function staleIndexMessage(indexed: string, current: string): string {
 const FIRST_K = 64;
 const WIDEN_FACTOR = 4;
 
+/** For comparing what was typed with a title. macOS can store accents in file names as separate characters. */
+const plain = (text: string) => text.normalize('NFC').toLowerCase().replace(/\s+/g, ' ').trim();
+
 /** Thrown when the live provider doesn't match the generation being searched — the query must not be embedded remotely. */
 export class ProviderMismatchError extends Error {
   constructor(msg: string) {
@@ -47,6 +56,8 @@ export class SearchService {
     floor?: number;
     /** Live accessor for the similarity floor — read on every search, so a settings change takes effect immediately. Takes precedence over `floor` when set. */
     getFloor?: () => number;
+    /** Title and heading of a note that has no other text; undefined for a note with text. */
+    emptyNoteName?: (note: ChunkMeta) => string | undefined;
   }) {}
 
   private snapshot(): SearchSnapshot {
@@ -66,7 +77,7 @@ export class SearchService {
         throw new ProviderMismatchError(staleIndexMessage(gen.embeddingFingerprint, fingerprint));
       }
       const [qv] = await provider.embed([clipQuery(query)], 'query');
-      return await this.groupHits(qv, limit, gen, snapshot);
+      return await this.groupHits(qv, limit, gen, snapshot, { query });
     } finally { snapshot.release?.(); }
   }
 
@@ -97,10 +108,20 @@ export class SearchService {
     limit: number,
     gen: GenerationRecord,
     snapshot: SearchSnapshot,
-    opts?: { excludePath?: string; expectedGeneration?: GenerationRecord },
+    opts?: { excludePath?: string; query?: string },
   ): Promise<NoteResult[]> {
     const tombstones = new Set(gen.tombstones);
     const floor = this.deps.getFloor ? this.deps.getFloor() : (this.deps.floor ?? -Infinity);
+
+    // A note without text is indexed by its title alone. Models rate a short title as close to any
+    // short query ("travel" got 45% for "love"), so such notes would hide the ones with text.
+    // They keep their place only when they are named like the query.
+    const query = opts?.query === undefined ? undefined : plain(opts.query);
+    const ranksLast = (note: ChunkMeta) => {
+      if (query === undefined) return false;
+      const name = this.deps.emptyNoteName?.(note);
+      return name !== undefined && !plain(name).includes(query);
+    };
 
     // Tombstones are filtered post-search, so a starved result set widens k (spec "Data flow").
     // Widening has no fixed attempt cap: a session that deleted many notes can bury a live match
@@ -119,15 +140,19 @@ export class SearchService {
         if (opts?.excludePath && meta.path === opts.excludePath) continue;
         const cur = byNote.get(meta.path);
         if (!cur || h.score > cur.score) {
-          byNote.set(meta.path, { path: meta.path, breadcrumb: meta.breadcrumb, score: h.score });
+          byNote.set(meta.path, {
+            path: meta.path, breadcrumb: meta.breadcrumb, score: h.score,
+            ...(ranksLast(meta) && { ranksLast: true as const }),
+          });
         }
       }
-      const notes = [...byNote.values()].sort((a, b) => b.score - a.score);
+      const best = [...byNote.values()].sort((a, b) => b.score - a.score);
+      const withText = best.filter((n) => !n.ranksLast);
       const { size } = await snapshot.client.stats();
       const exhausted = k >= size || hits.length < k;
       const belowFloor = hits.length > 0 && hits[hits.length - 1].score < floor;
-      if (notes.length >= limit || exhausted || belowFloor) {
-        return notes.slice(0, limit);
+      if (withText.length >= limit || exhausted || belowFloor) {
+        return [...withText, ...best.filter((n) => n.ranksLast)].slice(0, limit);
       }
       k = Math.min(k * WIDEN_FACTOR, Math.max(size, 1));
     }

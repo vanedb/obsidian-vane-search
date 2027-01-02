@@ -86,7 +86,10 @@ async function setup({ index = true, settings = configs.a } = {}) {
         const meta = source.list().find((f) => f.path === path);
         return meta ? Object.assign(new TFile(), { path, extension: 'md', stat: meta }) : null;
       }, cachedRead: (file: TFile) => source.read(file.path),
-    }, workspace: { getLeavesOfType: () => [] } };
+    }, metadataCache: { getCache: (path: string) => {
+      const meta = source.list().find((f) => f.path === path);
+      return meta ? { sections: meta.size ? [{ type: 'paragraph' }] : undefined } : null;
+    } }, workspace: { getLeavesOfType: () => [] } };
     plugin.vaneSettings = { ...settings, queryPrefix: 'search_query: ', docPrefix: 'search_document: ' };
     plugin.post = post;
     plugin.provider = plugin.makeProvider();
@@ -745,6 +748,27 @@ describe('keeping the index in step with the vault', () => {
     await p.indexVault();
     expect(p.status).toContain('indexing failed');
     expect(await top(p, 'zebra crossing')).toBe('n0.md');
+    p.onunload();
+  });
+
+  it('lists a note without text last, until it gets text', async () => {
+    const s = await setup({ index: false }); const p = s.plugin;
+    s.source.set('travel.md', '');
+    await p.indexVault();
+    const modal = new VaneSearchModal(p.app, p.search, () => p.status);
+    const shown = async () => (await modal.getSuggestions('travel agency tips')).map((r) => {
+      const lines: string[] = [];
+      modal.renderSuggestion(r, { createEl: (_: string, o: any) => { lines.push(o.text); return { createEl: () => {} }; } } as any);
+      return lines[1];
+    });
+    const before = await shown();
+    expect(before).toHaveLength(3);
+    expect(before[2]).toMatch(/^travel\.md · \d+% · no text$/);
+    const pct = before.map((line) => Number(/(\d+)%/.exec(line)![1]));
+    expect(pct[2]).toBeGreaterThan(Math.max(pct[0], pct[1]));
+
+    s.source.set('travel.md', 'travel agency tips and prices', 2); await edit(p, 'travel.md');
+    expect((await shown())[0]).toMatch(/^travel\.md · \d+%$/);
     p.onunload();
   });
 

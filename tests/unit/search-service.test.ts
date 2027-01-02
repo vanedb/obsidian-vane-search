@@ -175,4 +175,55 @@ describe('SearchService', () => {
     await expect(search).rejects.toBeInstanceOf(ProviderMismatchError);
     await expect(search).rejects.toThrow('different provider');
   });
+
+  describe('notes without text', () => {
+    /** `empty` maps a path to the heading of a note that has nothing else. */
+    const service = (hits: IndexHit[], paths: string[], empty: Record<string, string>) => {
+      const { client, ks } = cannedClient(hits, hits.length);
+      const gen = genWith(Object.fromEntries(paths.map((p, i) => [i, `${p}#0`])));
+      const svc = new SearchService({
+        getProvider: () => provider, client, resolve: (o) => meta(o.split('#')[0]), getGen: () => gen,
+        emptyNoteName: (n) => n.path in empty ? `${n.breadcrumb}\n${empty[n.path]}` : undefined,
+      });
+      return { svc, ks };
+    };
+    const order = async (svc: SearchService, query: string, limit?: number) => (await svc.search(query, limit)).map((r) => r.path);
+
+    it('ranks them below notes with text, whatever their score', async () => {
+      const { svc } = service([{ vaneId: 0, score: 0.45 }, { vaneId: 1, score: 0.36 }, { vaneId: 2, score: 0.35 }, { vaneId: 3, score: 0.1 }],
+        ['travel.md', 'Family letter.md', 'Shopping.md', 'Garden.md'], { 'travel.md': '', 'Shopping.md': 'Shopping' });
+      const results = await svc.search('love');
+      expect(results.map((r) => [r.path, r.score, !!r.ranksLast])).toEqual([
+        ['Family letter.md', 0.36, false], ['Garden.md', 0.1, false], ['travel.md', 0.45, true], ['Shopping.md', 0.35, true],
+      ]);
+    });
+
+    it('ranks them by score when the title or the heading contains the query', async () => {
+      const { svc } = service([{ vaneId: 0, score: 0.9 }, { vaneId: 1, score: 0.6 }, { vaneId: 2, score: 0.4 }],
+        ['Anna Smith.md', 'Untitled.md', 'Letter.md'], { 'Anna Smith.md': '', 'Untitled.md': 'Love  songs' });
+      expect(await order(svc, ' anna ')).toEqual(['Anna Smith.md', 'Letter.md', 'Untitled.md']);
+      expect(await order(svc, 'love songs')).toEqual(['Untitled.md', 'Letter.md', 'Anna Smith.md']);
+      expect(await order(svc, 'Anna at the sea')).toEqual(['Letter.md', 'Anna Smith.md', 'Untitled.md']);
+    });
+
+    it('matches a title stored with split accents, as macOS can do', async () => {
+      const path = 'Cafe\u0301.md';
+      const { svc } = service([{ vaneId: 0, score: 0.9 }, { vaneId: 1, score: 0.4 }], [path, 'Letter.md'], { [path]: '' });
+      expect(await order(svc, 'caf\u00e9')).toEqual([path, 'Letter.md']);
+    });
+
+    it('still finds the notes with text when empty notes fill the first page of hits', async () => {
+      const hits = Array.from({ length: 200 }, (_, i) => ({ vaneId: i, score: 0.9 - i * 0.001 }));
+      const paths = hits.map((_, i) => i < 150 ? `e${i}.md` : `t${i}.md`);
+      const { svc, ks } = service(hits, paths, Object.fromEntries(paths.slice(0, 150).map((p) => [p, ''])));
+      expect(await order(svc, 'love', 3)).toEqual(['t150.md', 't151.md', 't152.md']);
+      expect(ks).toEqual([64, 200]);
+    });
+
+    it('leaves related notes as they are', async () => {
+      const { svc } = service([{ vaneId: 0, score: 0.45 }, { vaneId: 1, score: 0.36 }], ['travel.md', 'Letter.md'], { 'travel.md': '' });
+      const results = await svc.searchVector(new Float32Array(64));
+      expect(results.map((r) => r.path)).toEqual(['travel.md', 'Letter.md']);
+    });
+  });
 });
