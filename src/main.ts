@@ -15,6 +15,7 @@ import { CHUNKER_VERSION, type ChunkRow } from './chunker/whole-file';
 import { runFullIndex, type FileSource } from './indexer/full-index';
 import { loadGenerationIntoIndex } from './indexer/load-generation';
 import { reconcileDeletions, removePaths } from './indexer/reconcile';
+import { emptyNoteName } from './search/empty-note';
 import { SearchService, staleIndexMessage, type ChunkMeta } from './search/search-service';
 import { VaneSearchModal } from './ui/search-modal';
 import { RelatedNotesView, RELATED_VIEW_TYPE, type RelatedNotesHost } from './ui/related-notes-view';
@@ -464,6 +465,7 @@ export default class VaneSearchPlugin extends Plugin {
       getGen: () => this.gen,
       getProviderFingerprint: () => embeddingFingerprint(this.provider, CHUNKER_VERSION),
       getFloor: () => this.vaneSettings.minScore,
+      emptyNoteName: (note) => emptyNoteName(note.breadcrumb, this.app.metadataCache.getCache(note.path)),
     });
 
     if (this.gen) {

@@ -88,7 +88,7 @@ export class VaneSearchModal extends SuggestModal<SearchResult> {
   renderSuggestion(r: SearchResult, el: HTMLElement): void {
     el.createEl('div', { text: r.breadcrumb });
     const pct = Math.round(Math.max(0, r.score) * 100);
-    el.createEl('small', { text: `${r.path} · ${pct}%` });
+    el.createEl('small', { text: `${r.path} · ${pct}%${r.ranksLast ? ' · no text' : ''}` });
     // The plugin ships no stylesheet, so the preview needs its own block to start on a new line.
     if (r.preview) el.createEl('div', { cls: 'vane-search-preview' }).createEl('small', { text: r.preview });
   }

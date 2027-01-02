@@ -49,8 +49,8 @@ build. The query **How should I care for young vegetables?** returned **Weekend
 garden** first (displayed score 68%), and selecting it opened that note. The
 same results survived quitting and relaunching Obsidian; edits and deletion
 were reflected in search. The
-[acceptance record](docs/releases/0.2.0-rc1-acceptance.md) has the builds, the
-full result list, and what was not tested.
+[release checklist](docs/releases/0.2.0.md) links a record for each candidate
+build, with the full results and what was not tested.
 
 1. Install Vane Search with BRAT or the manual steps above. To build from
    this repository instead, run `npm ci && npm run build`, then
@@ -69,6 +69,11 @@ full result list, and what was not tested.
    six-note run it ranked first, followed by Cycling maintenance and Piano
    practice. Ranking and displayed scores can change with the model or vault
    contents; the observed result is not a guarantee for other vaults.
+
+Notes without text, blank or with only properties or one heading, are listed
+below the notes with text and marked **no text**, unless their title or heading
+contains what you typed. Models rate a short title as close to any short query,
+so such notes could otherwise come first.
 
 After the first index, Vane Search keeps itself up to date: edits, new notes
 and deletions are picked up within seconds, and changes made while Obsidian was
